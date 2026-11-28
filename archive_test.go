@@ -81,13 +81,13 @@ func TestArchiveConnectionPoolsSeparateServingReadsFromWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
-	if got := reader.DB.Stats().MaxOpenConnections; got != 4 {
-		t.Fatalf("serving archive has %d max connections, want 4", got)
+	if got := reader.DB.Stats().MaxOpenConnections; got != 8 {
+		t.Fatalf("serving archive has %d max connections, want 8", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	connections := make([]*sql.Conn, 0, 4)
-	for range 4 {
+	connections := make([]*sql.Conn, 0, 8)
+	for range 8 {
 		connection, err := reader.DB.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -99,8 +99,8 @@ func TestArchiveConnectionPoolsSeparateServingReadsFromWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := reader.DB.Stats().Idle; got != 4 {
-		t.Fatalf("serving archive retained %d idle connections, want 4", got)
+	if got := reader.DB.Stats().Idle; got != 8 {
+		t.Fatalf("serving archive retained %d idle connections, want 8", got)
 	}
 	if _, err := reader.DB.Exec(`INSERT INTO versions(label,timestamp,source,event_count,declared_count,deletion_count)
 		VALUES('should-fail',0,'test',0,0,0)`); err == nil {
@@ -348,11 +348,11 @@ func TestViewerUsesSignedNativeGridTilesAndExactCorners(t *testing.T) {
 		"generation!==refreshGeneration)return {kind:'detail',stale:true}",
 		"if(generation!==refreshGeneration){if(result.bitmap)result.bitmap.close();return false}",
 		"Promise.allSettled(background)",
-		"Math.floor(map.getZoom())",
+		"Math.floor(zoom)",
 		"const nativeZoomThreshold=10.5",
-		"const movingDataLevel=()=>map.getZoom()>=nativeZoomThreshold?maxDataZoom:",
-		"map.getZoom()>=nativeZoomThreshold?maxDataZoom",
-		"movingDataLevel()+1",
+		"const movingDataLevel=(zoom=map.getZoom())=>zoom>=nativeZoomThreshold?maxDataZoom:",
+		"zoom>=nativeZoomThreshold?maxDataZoom",
+		"movingDataLevel(zoom)+1",
 		"const inFlightTiles=new Map()",
 		"const fetches=new Map()",
 		"inFlightTiles.get(url)",
@@ -361,14 +361,14 @@ func TestViewerUsesSignedNativeGridTilesAndExactCorners(t *testing.T) {
 		"refreshTiles(coarseZ,true)",
 		"if(version!==archiveVersion||coarseSignature!==viewportSignature(coarseZ))return",
 		"touchLoadedTile(key,visible,stage)",
-		"const fallbackDelayMs=300",
+		"const fallbackDelayMs=500",
 		"suppressFallback",
 		"function viewportSignature(z=movingDataLevel())",
 		"function scheduleTileRefresh(settled)",
 		"map.on('move',()=>scheduleTileRefresh(false))",
 		"map.on('moveend',()=>scheduleTileRefresh(true))",
 		"displayedLevel!==z",
-		"const tileLoadConcurrency=4",
+		"const tileLoadConcurrency=48",
 		"async function runTilePool",
 		"const moveRefreshDelayMs=100",
 		"allowFallback",

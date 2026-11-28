@@ -20,14 +20,14 @@
   <script src="https://unpkg.com/maplibre-gl@5.9.0/dist/maplibre-gl.js"></script>
   <script src="/pixel-tile-layer.js"></script>
   <script>
-    const appVersion='0.1.1';
+    const appVersion='0.1.2';
     const gridSize=25,tileSize=256,maxDataZoom=13,earthRadius=6378137,mercatorHalfWorld=Math.PI*earthRadius;
     const params=new URLSearchParams(location.search);
     const select=document.querySelector('#version'),status=document.querySelector('#status');
     let pixelTileLayer=null,archiveVersion=null,refreshGeneration=0,displayedLevel=null,lastViewportSignature='',activeRefresh=null;
     const maxCachedTiles=256;
     const fallbackDelayMs=500;
-    const tileLoadConcurrency=12;
+    const tileLoadConcurrency=48;
     const moveRefreshDelayMs=100;
     const tileUsage=new Map();
     const missingTiles=new Set();
@@ -99,8 +99,8 @@
         .map(([lng,lat])=>[lng+world*360,lat]);
     }
     const nativeZoomThreshold=10.5;
-    const movingDataLevel=()=>map.getZoom()>=nativeZoomThreshold?maxDataZoom:clamp(Math.floor(map.getZoom()),0,maxDataZoom);
-    const settledDataLevel=()=>map.getZoom()>=nativeZoomThreshold?maxDataZoom:clamp(movingDataLevel()+1,0,maxDataZoom);
+    const movingDataLevel=(zoom=map.getZoom())=>zoom>=nativeZoomThreshold?maxDataZoom:clamp(Math.floor(zoom),0,maxDataZoom);
+    const settledDataLevel=(zoom=map.getZoom())=>zoom>=nativeZoomThreshold?maxDataZoom:clamp(movingDataLevel(zoom)+1,0,maxDataZoom);
     function viewportSignature(z=movingDataLevel()){
       return `${archiveVersion}/${z}/`+visibleNativeTiles(map.getBounds(),z).map(({x,y,world})=>`${x}/${y}@${world}`).join(',');
     }
@@ -128,7 +128,10 @@
           }
           if(version!==archiveVersion||coarseSignature!==viewportSignature(coarseZ))return;
           const detailZ=settledDataLevel();
-          if(detailZ!==coarseZ)refreshTiles(detailZ,false);
+          if(detailZ===coarseZ)return;
+          refreshTiles(detailZ,false).then(detailComplete=>{
+            if(detailComplete&&version===archiveVersion&&coarseSignature===viewportSignature(coarseZ))prefetchNextLevel();
+          });
         });
         return;
       }
@@ -170,24 +173,87 @@
     }
 
     const tileURL=(version,z,x,y)=>`/tiles/${version}/${z}/${x}/${y}.png?optional=1`;
+    function requestTileBlob(url,init){
+      return fetch(url,init).then(response=>{
+        if(response.status===204||response.status===404){
+          missingTiles.add(url);
+          if(missingTiles.size>5000)missingTiles.delete(missingTiles.values().next().value);
+          return null;
+        }
+        if(!response.ok)throw new Error(`Tile ${url}: ${response.status}`);
+        return response.blob();
+      });
+    }
+
+    // Prefetch: after a settled view completes, warm the level the next
+    // one-step zoom-in will want, so each cold zoom level doesn't cost a full
+    // origin round trip on arrival. Only the central region (what stays on
+    // screen after zooming in by one) is fetched, nearest-first and capped.
+    const prefetchLimit=64,prefetchCacheLimit=256,prefetchRegionScale=0.6;
+    const prefetchedTiles=new Map(); // url -> {controller,promise}
+    function abortPrefetches(){
+      for(const entry of prefetchedTiles.values())entry.controller.abort();
+      prefetchedTiles.clear();
+    }
+    function centralBounds(bounds,scale){
+      const west=bounds.getWest(),east=bounds.getEast()<west?bounds.getEast()+360:bounds.getEast();
+      const south=latToMercatorY(bounds.getSouth()),north=latToMercatorY(bounds.getNorth());
+      const midLng=(west+east)/2,halfLng=(east-west)/2*scale;
+      const midY=(south+north)/2,halfY=(north-south)/2*scale;
+      const latFor=my=>projectedToLngLat(0,my)[1];
+      return {getWest:()=>midLng-halfLng,getEast:()=>midLng+halfLng,getSouth:()=>latFor(midY-halfY),getNorth:()=>latFor(midY+halfY)};
+    }
+    function prefetchNextLevel(){
+      if(!pixelTileLayer||!archiveVersion)return;
+      const zoom=map.getZoom();
+      if(settledDataLevel(zoom)>=maxDataZoom)return;
+      const version=archiveVersion,z=settledDataLevel(zoom+1);
+      const region=centralBounds(map.getBounds(),prefetchRegionScale);
+      const urls=[];
+      for(const {x,y,world} of prioritizeNativeTiles(visibleNativeTiles(region,z),z,region)){
+        if(urls.length>=prefetchLimit)break;
+        const url=tileURL(version,z,x,y);
+        if(urls.includes(url)||missingTiles.has(url)||inFlightTiles.has(url))continue;
+        if(pixelTileLayer.hasTile(`${version}/${z}/${x}/${y}@${world}`))continue;
+        urls.push(url);
+      }
+      const keep=new Set(urls);
+      // Abort only stale in-flight prefetches; completed ones stay cached.
+      for(const [url,entry] of prefetchedTiles)if(!entry.done&&!keep.has(url)){entry.controller.abort();prefetchedTiles.delete(url)}
+      for(const url of urls){
+        if(prefetchedTiles.has(url))continue;
+        const controller=new AbortController();
+        const entry={controller,promise:null,done:false};
+        entry.promise=requestTileBlob(url,{signal:controller.signal,priority:'low'});
+        entry.promise.then(()=>{entry.done=true},()=>{if(prefetchedTiles.get(url)===entry)prefetchedTiles.delete(url)});
+        prefetchedTiles.set(url,entry);
+      }
+      while(prefetchedTiles.size>prefetchCacheLimit){
+        const [url,entry]=prefetchedTiles.entries().next().value;
+        entry.controller.abort();prefetchedTiles.delete(url);
+      }
+    }
+
     async function fetchTileBlob(version,z,x,y,fetches){
       const url=tileURL(version,z,x,y);
       if(missingTiles.has(url))return null;
       if(fetches.has(url))return fetches.get(url);
+      const prefetched=prefetchedTiles.get(url);
+      if(prefetched){
+        // Hand the prefetch over to the normal in-flight bookkeeping so the
+        // refresh can share and (if obsolete) abort it like its own request.
+        prefetchedTiles.delete(url);
+        const promise=prefetched.promise.finally(()=>{if(inFlightTiles.get(url)?.promise===promise)inFlightTiles.delete(url)});
+        if(!prefetched.done)inFlightTiles.set(url,{controller:prefetched.controller,promise});
+        fetches.set(url,promise);
+        return promise;
+      }
       const existing=inFlightTiles.get(url);
       let promise=existing&&existing.promise;
       if(!promise){
         const controller=new AbortController();
-        promise=(async()=>{
-          const response=await fetch(url,{signal:controller.signal});
-          if(response.status===204||response.status===404){
-            missingTiles.add(url);
-            if(missingTiles.size>5000)missingTiles.delete(missingTiles.values().next().value);
-            return null;
-          }
-          if(!response.ok)throw new Error(`Tile ${z}/${x}/${y}: ${response.status}`);
-          return response.blob();
-        })().finally(()=>{if(inFlightTiles.get(url)?.promise===promise)inFlightTiles.delete(url)});
+        promise=requestTileBlob(url,{signal:controller.signal})
+          .finally(()=>{if(inFlightTiles.get(url)?.promise===promise)inFlightTiles.delete(url)});
         inFlightTiles.set(url,{controller,promise});
       }
       fetches.set(url,promise);
@@ -252,7 +318,7 @@
     function clearTileCache(){
       refreshGeneration++;
       for(const request of inFlightTiles.values())request.controller.abort();
-      inFlightTiles.clear();activeRefresh=null;
+      inFlightTiles.clear();abortPrefetches();activeRefresh=null;
       cancelNativeRetry();nativeRetryAttempt=0;
       if(moveRefreshTimer){clearTimeout(moveRefreshTimer);moveRefreshTimer=0}
       if(pixelTileLayer)pixelTileLayer.clear();

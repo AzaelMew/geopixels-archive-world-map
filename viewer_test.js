@@ -119,6 +119,7 @@ function loadViewerFunctions(options = {}) {
       settledDataLevel,
       scheduleTileRefresh,
       performRefresh,
+      prefetchNextLevel,
       appVersion: typeof appVersion==='undefined'?null:appVersion,
       creditText: credit.textContent,
       setZoom(value){zoomForTest(value)},
@@ -187,7 +188,7 @@ test('native z13 transition remains at actual MapLibre zoom 10.5', () => {
 
 test('rendered credit uses the centrally defined application version', () => {
   const {appVersion, creditText} = loadViewerFunctions();
-  assert.equal(appVersion, '0.1.1');
+  assert.equal(appVersion, '0.1.2');
   assert.equal(creditText, `By Azael - V${appVersion}`);
 });
 
@@ -1300,4 +1301,62 @@ test('intentional 204 native settle does not arm transient retries', async () =>
   await viewer.scheduleTileRefresh(true);
   for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r));
   assert.equal(timers.length, 0, 'all-empty region armed a transient retry');
+});
+
+test('settled view prefetches the next zoom-in level for its central tiles', async () => {
+  const viewer = loadViewerFunctions({zoom: 7.4});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', 8);
+  viewer.setTargets([{x: 1, y: 1, world: 0}, {x: 2, y: 1, world: 0}]);
+
+  viewer.prefetchNextLevel();
+  assert.deepEqual(viewer.fetchCalls, [
+    '/tiles/v/9/1/1.png?optional=1',
+    '/tiles/v/9/2/1.png?optional=1',
+  ]);
+});
+
+test('refresh reuses prefetched tiles instead of fetching them again', async () => {
+  const viewer = loadViewerFunctions({zoom: 7.4});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', 8);
+  viewer.setTargets([{x: 1, y: 1, world: 0}]);
+
+  viewer.prefetchNextLevel();
+  assert.equal(viewer.fetchCalls.length, 1);
+  assert.equal(await viewer.performRefresh('v', 9, 'zoomed-in', false), true);
+  assert.equal(viewer.fetchCalls.length, 1, 'prefetched tile was fetched twice');
+  assert.equal(layer.tiles.get('v/9/1/1@0').hidden, false);
+});
+
+test('prefetch skips already resident tiles and does nothing at native zoom', () => {
+  const viewer = loadViewerFunctions({zoom: 7.4});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', 8);
+  viewer.setTargets([{x: 1, y: 1, world: 0}]);
+  layer.tiles.set('v/9/1/1@0', {hidden: true});
+  viewer.prefetchNextLevel();
+  assert.deepEqual(viewer.fetchCalls, []);
+
+  layer.tiles.clear();
+  viewer.setZoom(11);
+  viewer.prefetchNextLevel();
+  assert.deepEqual(viewer.fetchCalls, []);
+});
+
+test('completed settle triggers the next-level prefetch', async () => {
+  const viewer = loadViewerFunctions({zoom: 7.4});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', null);
+  viewer.setTargets([{x: 1, y: 1, world: 0}]);
+
+  viewer.scheduleTileRefresh(true);
+  await spinUntil(() => viewer.fetchCalls.includes('/tiles/v/9/1/1.png?optional=1'), 'settle never prefetched z9');
+  const calls = viewer.fetchCalls;
+  assert.equal(calls.at(-1), '/tiles/v/9/1/1.png?optional=1', 'prefetch must start after the visible levels');
+  assert.ok(calls.indexOf('/tiles/v/8/1/1.png?optional=1') < calls.length - 1, 'detail level was not loaded before prefetch');
 });

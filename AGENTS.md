@@ -11,7 +11,7 @@ bumps when there is something worth marking, and that is all.
 - **Where:** single constant `const appVersion='...'` near the top of the
   inline script in `index.html`. Nothing else hard-codes the version; the
   bottom-left map credit renders `By Azael - V<appVersion>` from it.
-- **Current value:** `'0.1.0'` (first tracked release, pre-1.0).
+- **Current value:** `'0.1.2'`.
 - **How to release:** change `appVersion` in exactly one place when shipping a
   user-visible behavior change. Format stays `V<major>.<minor>` while ZeroVer
   applies (e.g. `V0.1.0`, `V0.1.1`, … ). Do not derive it from
