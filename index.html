@@ -33,12 +33,35 @@
     .switch-text{display:flex;flex-direction:column;font-size:13px;font-weight:600} .switch-text small{font-size:11px;font-weight:400;color:var(--muted)}
     .hint{font-size:11px;line-height:1.35;color:var(--muted)} .hint:empty{display:none}
     #status{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums} #status:empty{display:none}
+    #screenshot{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;font:inherit;font-size:13px;font-weight:600;padding:8px 10px;border:1px solid var(--field-border);border-radius:8px;background:var(--field-bg);color:inherit;cursor:pointer;transition:border-color .15s,color .15s}
+    #screenshot:hover{border-color:var(--field-hover)} #screenshot:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px #3b82f633}
+    #screenshot svg{width:15px;height:15px} #screenshot[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+    #export-panel{display:flex;flex-direction:column;gap:8px} #export-panel[hidden]{display:none}
+    .scales{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+    .scales button,.export-actions button{font:inherit;font-size:12px;font-weight:600;padding:6px 4px;border:1px solid var(--field-border);border-radius:7px;background:var(--field-bg);color:inherit;cursor:pointer;transition:border-color .15s,color .15s}
+    .scales button:hover:not(:disabled),.export-actions button:hover:not(:disabled){border-color:var(--field-hover)}
+    .scales button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+    .scales button:disabled{opacity:.4;cursor:not-allowed}
+    .export-actions{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+    .export-actions button:disabled{opacity:.5;cursor:default}
+    #export-start{border-color:var(--accent);color:var(--accent)}
+    .coords{display:flex;align-items:flex-start;gap:8px}
+    #export-coords{flex:1;min-width:0;white-space:pre-line;font-size:12px;line-height:1.5;color:var(--panel-fg);font-variant-numeric:tabular-nums}
+    #export-size{white-space:nowrap}
+    #export-copy{flex:none;font:inherit;font-size:11px;font-weight:600;padding:4px 8px;border:1px solid var(--field-border);border-radius:6px;background:var(--field-bg);color:var(--muted);cursor:pointer;transition:border-color .15s,color .15s}
+    #export-copy:hover{border-color:var(--field-hover);color:var(--panel-fg)} #export-copy:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px #3b82f633}
+    #selection{position:absolute;z-index:3;box-sizing:border-box;border:1.5px solid #fff;background:#3b82f633;box-shadow:0 0 0 1px #0008;pointer-events:none;touch-action:none}
+    #selection[hidden]{display:none} #selection:not([hidden]){display:block}
+    #selection-label{position:absolute;top:-24px;left:-1.5px;padding:2px 7px;border-radius:6px;background:#000c;color:#fff;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+    #selection-label.warn{background:#b45309}
+    #map.selecting,#map.selecting canvas{cursor:crosshair} #map.selecting{touch-action:none}
     #credit{display:flex;align-items:center;height:23px;padding:0 8px;border-radius:12px;background:#000c;color:#e1e3e9;box-sizing:border-box}
     .context-link{color:#111;font-weight:600;text-decoration:none;white-space:nowrap}
   </style>
 </head>
 <body>
   <div id="map"></div>
+  <div id="selection" hidden aria-hidden="true"><span id="selection-label"></span></div>
   <div id="controls">
     <div class="brand-row">
       <div class="brand">GeoPixels <span>archive</span></div>
@@ -54,12 +77,36 @@
       <span class="hint" id="detail-hint"></span></label>
     <label class="switch"><input id="low-power" type="checkbox"><span class="track" aria-hidden="true"></span>
       <span class="switch-text">Low power<small>Fewer tiles, no prefetch</small></span></label>
+    <button id="screenshot" type="button" aria-pressed="false" title="Export a pixel-art area">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></svg>
+      <span>Screenshot</span>
+    </button>
+    <div id="export-panel" hidden>
+      <span class="field-label">Export <output id="export-size">—</output></span>
+      <div class="field">
+        <span class="field-label">Grid</span>
+        <div class="coords">
+          <output id="export-coords">—</output>
+          <button type="button" id="export-copy" title="Copy grid coordinates">Copy</button>
+        </div>
+      </div>
+      <div class="scales">
+        <button type="button" id="scale-1">1×</button>
+        <button type="button" id="scale-2">2×</button>
+        <button type="button" id="scale-4">4×</button>
+        <button type="button" id="scale-8">8×</button>
+      </div>
+      <div class="export-actions">
+        <button type="button" id="export-start">Download</button>
+        <button type="button" id="export-cancel">Cancel</button>
+      </div>
+    </div>
     <span id="status">Loading…</span>
   </div>
   <script src="https://unpkg.com/maplibre-gl@5.9.0/dist/maplibre-gl.js" integrity="sha384-81ppUWZZO+pveTPk4qU9cZuScEFULHfuOMHVJHFZ7xVBlWQTG1zsPrVIMGAl1WMb" crossorigin="anonymous"></script>
   <script src="/pixel-tile-layer.js"></script>
   <script>
-    const appVersion='0.2.0';
+    const appVersion='0.3.0';
     const gridSize=25,tileSize=256,maxDataZoom=13,earthRadius=6378137,mercatorHalfWorld=Math.PI*earthRadius;
     const params=new URLSearchParams(location.search);
     // Bad/half-written share links (?lat=abc) must not become NaN: MapLibre's
@@ -77,6 +124,7 @@
     const clamp=(value,min,max)=>Math.max(min,Math.min(max,value));
     const select=document.querySelector('#version'),status=document.querySelector('#status');
     let pixelTileLayer=null,archiveVersion=null,refreshGeneration=0,displayedLevel=null,lastViewportSignature='',activeRefresh=null;
+    const versionLabels=new Map();
     const maxCachedTiles=256;
     const fallbackDelayMs=500;
     const tileLoadConcurrency=48;
@@ -770,7 +818,7 @@
           const date=new Date(label);
           return Number.isNaN(date.getTime())?label:date.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
         };
-        for(const version of versions){const option=document.createElement('option');option.value=version.id;option.textContent=`${versionName(version.label)} · ${compactCount.format(version.eventCount)} events`;option.title=`${version.label} (${version.eventCount.toLocaleString()} events)`;select.append(option)}
+        for(const version of versions){const option=document.createElement('option');option.value=version.id;option.textContent=`${versionName(version.label)} · ${compactCount.format(version.eventCount)} events`;option.title=`${version.label} (${version.eventCount.toLocaleString()} events)`;versionLabels.set(String(version.id),version.label);select.append(option)}
         const requestedVersion=params.get('version');
         const initialVersion=(versions.find(version=>String(version.id)===requestedVersion)||versions.at(-1)).id;
         select.value=initialVersion;showVersion(initialVersion);select.onchange=()=>showVersion(select.value);status.textContent='';updateDetailHint();
@@ -780,6 +828,349 @@
     map.on('moveend',()=>scheduleTileRefresh(true));
     map.on('moveend',updateUrl);
     map.on('moveend',updateDetailHint);
+
+    // Screenshot export: pixel art only, one image pixel per z13 archive cell.
+    // Tiles are fetched directly (never through inFlightTiles/tileUsage), so a
+    // 289-tile selection cannot disturb the viewer's own cache or live map.
+    // PNGs are decoded, composited and re-encoded here in JS: reading pixels
+    // back from a canvas is not pixel-exact in Brave, whose anti-fingerprinting
+    // farbling perturbs getImageData/toBlob by ±1 in a channel, and exports are
+    // used as palette-exact templates.
+    const maxSelectionSide=4096,maxExportSide=16384,exportConcurrency=8;
+    const screenshotButton=document.querySelector('#screenshot'),exportPanel=document.querySelector('#export-panel'),exportSize=document.querySelector('#export-size');
+    const exportCoords=document.querySelector('#export-coords'),exportCopy=document.querySelector('#export-copy');
+    const selectionElement=document.querySelector('#selection'),selectionLabel=document.querySelector('#selection-label');
+    const exportStart=document.querySelector('#export-start'),exportCancel=document.querySelector('#export-cancel');
+    const scaleButtons=[1,2,4,8].map(scale=>({scale,button:document.querySelector(`#scale-${scale}`)}));
+    const mapContainer=map.getContainer();
+    let selecting=false,selection=null,selectionAnchor=null,exportScale=1,exportAbort=null;
+    const pngSignature=[137,80,78,71,13,10,26,10],crcTable=new Uint32Array(256);
+    for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;crcTable[n]=c>>>0}
+    const abortError=()=>Object.assign(new Error('Export cancelled'),{name:'AbortError'});
+    const readU32=(bytes,at)=>(bytes[at]<<24|bytes[at+1]<<16|bytes[at+2]<<8|bytes[at+3])>>>0;
+    function writeU32(bytes,at,value){bytes[at]=value>>>24;bytes[at+1]=value>>>16&255;bytes[at+2]=value>>>8&255;bytes[at+3]=value&255}
+    function crc32(bytes){
+      let crc=0xffffffff;
+      for(let i=0;i<bytes.length;i++)crc=crcTable[(crc^bytes[i])&255]^(crc>>>8);
+      return (crc^0xffffffff)>>>0;
+    }
+    function pngChunk(type,data){
+      const chunk=new Uint8Array(12+data.length),input=new Uint8Array(4+data.length);
+      for(let i=0;i<4;i++){chunk[4+i]=input[i]=type.charCodeAt(i)}
+      input.set(data,4);
+      writeU32(chunk,0,data.length);chunk.set(data,8);writeU32(chunk,8+data.length,crc32(input));
+      return chunk;
+    }
+    async function collectStream(stream){
+      const reader=stream.getReader(),chunks=[];let total=0;
+      for(;;){const {done,value}=await reader.read();if(done)break;chunks.push(value);total+=value.length}
+      const bytes=new Uint8Array(total);let at=0;
+      for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.length}
+      return bytes;
+    }
+    const inflateZlib=bytes=>collectStream(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')));
+    function paeth(left,up,upLeft){
+      const estimate=left+up-upLeft,dl=Math.abs(estimate-left),du=Math.abs(estimate-up),dul=Math.abs(estimate-upLeft);
+      return dl<=du&&dl<=dul?left:du<=dul?up:upLeft;
+    }
+    // Decodes the archive's own tiles: 8-bit RGB/RGBA, non-interlaced (the Go
+    // server only encodes *image.NRGBA, which image/png writes as type 2 or 6).
+    // Returns straight (non-premultiplied) RGBA, matching what Go's NRGBA path
+    // writes. Anything else throws instead of guessing.
+    async function decodePNG(bytes){
+      if(bytes.length<pngSignature.length||pngSignature.some((value,index)=>bytes[index]!==value))throw new Error('Not a PNG');
+      let header=null;
+      const idat=[];let length=0;
+      for(let at=8;at+12<=bytes.length;){
+        const size=readU32(bytes,at),type=String.fromCharCode(...bytes.subarray(at+4,at+8));
+        if(at+12+size>bytes.length)throw new Error('Truncated PNG chunk');
+        const body=bytes.subarray(at+8,at+8+size);
+        if(type==='IHDR')header={width:readU32(body,0),height:readU32(body,4),depth:body[8],colourType:body[9],interlace:body[12]};
+        else if(type==='IDAT'){idat.push(body);length+=size}
+        else if(type==='IEND')break;
+        at+=12+size;
+      }
+      if(!header)throw new Error('PNG has no IHDR');
+      const {width,height,depth,colourType,interlace}=header;
+      if(depth!==8||interlace!==0||!(colourType===6||colourType===2))
+        throw new Error(`Unsupported PNG: depth ${depth}, colour type ${colourType}, interlace ${interlace}`);
+      const compressed=new Uint8Array(length);let offset=0;
+      for(const part of idat){compressed.set(part,offset);offset+=part.length}
+      const raw=await inflateZlib(compressed);
+      const channels=colourType===6?4:3,stride=width*channels;
+      if(raw.length<height*(stride+1))throw new Error('Truncated PNG data');
+      const lines=new Uint8Array(stride*height);
+      for(let y=0;y<height;y++){
+        const filter=raw[y*(stride+1)],source=y*(stride+1)+1,dest=y*stride,prior=dest-stride;
+        for(let i=0;i<stride;i++){
+          const left=i>=channels?lines[dest+i-channels]:0,up=y>0?lines[prior+i]:0;
+          const predictor=filter===1?left:filter===2?up:filter===3?(left+up)>>1:filter===4?paeth(left,up,y>0&&i>=channels?lines[prior+i-channels]:0):-1;
+          if(predictor<0&&filter!==0)throw new Error(`Unsupported PNG filter ${filter}`);
+          lines[dest+i]=(raw[source+i]+(predictor<0?0:predictor))&255;
+        }
+      }
+      const pixels=new Uint8ClampedArray(width*height*4);
+      for(let i=0,count=width*height;i<count;i++){
+        const source=i*channels,dest=i*4;
+        pixels[dest]=lines[source];pixels[dest+1]=lines[source+1];pixels[dest+2]=lines[source+2];
+        pixels[dest+3]=colourType===6?lines[source+3]:255;
+      }
+      return {width,height,pixels};
+    }
+    // Encodes straight RGBA as an 8-bit RGBA PNG, upscaling by nearest
+    // neighbour on the way: each source row is expanded into one output row
+    // (filter byte 0 + width*scale*4 bytes) which is written `scale` times, so
+    // a 16384-wide output never exists as a materialised image.
+    async function encodePNG(pixels,width,height,scale=1,signal){
+      const outWidth=width*scale,outHeight=height*scale,rowSize=outWidth*4+1,row=new Uint8Array(rowSize),batchSize=Math.max(262144,rowSize);
+      const header=new Uint8Array(13);
+      writeU32(header,0,outWidth);writeU32(header,4,outHeight);header[8]=8;header[9]=6;
+      const compressor=new CompressionStream('deflate'),writer=compressor.writable.getWriter();
+      const compressed=collectStream(compressor.readable);
+      let batch=new Uint8Array(batchSize),filled=0;
+      const flush=async()=>{
+        if(!filled)return;
+        const ready=batch,used=filled;batch=new Uint8Array(batchSize);filled=0;
+        await writer.write(ready.subarray(0,used));
+      };
+      for(let y=0;y<height;y++){
+        if(signal?.aborted)throw abortError();
+        row[0]=0;
+        for(let x=0;x<width;x++){
+          const source=(y*width+x)*4;
+          for(let copy=0;copy<scale;copy++){
+            const dest=1+(x*scale+copy)*4;
+            row[dest]=pixels[source];row[dest+1]=pixels[source+1];row[dest+2]=pixels[source+2];row[dest+3]=pixels[source+3];
+          }
+        }
+        // Copies 2..scale use filter 2 (Up): identical to the row above, so
+        // they are all zeros and compress to almost nothing. Unfiltered
+        // repeats of a 64 KB row sit past deflate's 32 KB window.
+        for(let copy=0;copy<scale;copy++){
+          if(filled+rowSize>batchSize)await flush();
+          if(copy===0)batch.set(row,filled);else{batch.fill(0,filled,filled+rowSize);batch[filled]=2}
+          filled+=rowSize;
+        }
+      }
+      await flush();
+      await writer.close();
+      const data=await compressed;
+      const parts=[new Uint8Array(pngSignature),pngChunk('IHDR',header)];
+      for(let at=0;at<data.length;at+=1<<20)parts.push(pngChunk('IDAT',data.subarray(at,at+(1<<20))));
+      if(!data.length)parts.push(pngChunk('IDAT',data));
+      parts.push(pngChunk('IEND',data.subarray(0,0)));
+      return new Blob(parts,{type:'image/png'});
+    }
+    const coordinatesText=sel=>`${sel.minX},${sel.maxY} ${sel.maxX},${sel.minY}`;
+    function updateExportCoords(sel){
+      // One corner per line: seven-digit coordinates with a sign would run into
+      // the Copy button on a single line in the 248px panel.
+      exportCoords.textContent=`${sel.minX},${sel.maxY}\n${sel.maxX},${sel.minY}`;
+    }
+    async function copyCoordinates(){
+      if(!selection)return;
+      const text=coordinatesText(selection);
+      try{
+        const clipboard=globalThis.navigator?.clipboard;
+        if(!clipboard?.writeText)throw new Error('Clipboard unavailable');
+        await clipboard.writeText(text);
+        exportCopy.textContent='Copied';
+        setTimeout(()=>{exportCopy.textContent='Copy'},1200);
+      }catch(error){status.textContent='Could not copy coordinates'}
+    }
+    const floorDiv=(value,divisor)=>Math.floor(value/divisor);
+    const cellAt=(mx,my)=>({x:Math.floor(mx/gridSize+0.5),y:Math.floor(my/gridSize+0.5)});
+    const cellFromLngLat=lngLat=>cellAt(lngToMercatorX(lngLat.lng),latToMercatorY(lngLat.lat));
+    const selectionSize=sel=>({width:sel.maxX-sel.minX+1,height:sel.maxY-sel.minY+1});
+    const allowedScales=sel=>{const {width,height}=selectionSize(sel);return [1,2,4,8].filter(scale=>width*scale<=maxExportSide&&height*scale<=maxExportSide)};
+    const defaultExportScale=sel=>{const {width,height}=selectionSize(sel);return width<=1024&&height<=1024?4:1};
+    // The viewer's grid-cell maths: cell = floor(mercator/gridSize + 0.5), which
+    // is the inverse of nativeTileRange and matches the server's gridCellTile.
+    function selectionBounds(anchor,point){
+      // shortcut: a selection is clamped to one world copy — lngToMercatorX
+      // stops at ±180°, so a drag across the antimeridian ends at the edge
+      // instead of stitching the opposite world copy into one export.
+      const far=(start,value)=>value>start?Math.min(value,start+maxSelectionSide-1):Math.max(value,start-maxSelectionSide+1);
+      const x=far(anchor.x,point.x),y=far(anchor.y,point.y);
+      return {minX:Math.min(anchor.x,x),maxX:Math.max(anchor.x,x),minY:Math.min(anchor.y,y),maxY:Math.max(anchor.y,y),clamped:x!==point.x||y!==point.y};
+    }
+    const mapInteractions=['dragPan','boxZoom','doubleClickZoom'];
+    const setMapInteraction=enabled=>{for(const name of mapInteractions){const interaction=map[name];enabled?interaction?.enable?.():interaction?.disable?.()}};
+    const containerPoint=event=>{const rect=mapContainer.getBoundingClientRect();return {x:clamp(event.clientX-rect.left,0,rect.width),y:clamp(event.clientY-rect.top,0,rect.height)}};
+    // Cells are read in the world copy the drag started in (the camera can sit
+    // past ±180° after panning around the globe), and drawn back there.
+    let selectionWorld=0;
+    const pointerCell=event=>{const point=containerPoint(event),lngLat=map.unproject([point.x,point.y]);return cellFromLngLat({lng:lngLat.lng-selectionWorld*360,lat:lngLat.lat})};
+    // The overlay is drawn from the clamped cell bounds, not the pointer, so it
+    // shows exactly what gets exported and follows the map when it moves.
+    function updateSelectionOverlay(){
+      if(!selection)return;
+      const rect=mapContainer.getBoundingClientRect();
+      const corner=(cx,cy)=>{const [lng,lat]=projectedToLngLat(cx*gridSize,cy*gridSize),p=map.project([lng+selectionWorld*360,lat]);return {x:p.x,y:p.y}};
+      const nw=corner(selection.minX-0.5,selection.maxY+0.5),se=corner(selection.maxX+0.5,selection.minY-0.5);
+      selectionElement.hidden=false;
+      selectionElement.style.left=`${rect.left+Math.min(nw.x,se.x)}px`;
+      selectionElement.style.top=`${rect.top+Math.min(nw.y,se.y)}px`;
+      selectionElement.style.width=`${Math.abs(se.x-nw.x)}px`;
+      selectionElement.style.height=`${Math.abs(se.y-nw.y)}px`;
+      const {width,height}=selectionSize(selection);
+      selectionLabel.textContent=`${width} × ${height} px`;
+      selectionLabel.classList?.toggle('warn',!!selection.clamped);
+    }
+    function updateScaleButtons(){
+      if(!selection)return;
+      const allowed=allowedScales(selection);
+      if(!allowed.includes(exportScale))exportScale=allowed[0];
+      for(const {scale,button} of scaleButtons){
+        button.disabled=!allowed.includes(scale);
+        button.setAttribute?.('aria-pressed',String(scale===exportScale));
+      }
+      const {width,height}=selectionSize(selection);
+      exportSize.textContent=`${width} × ${height} px · ${exportScale}×`;
+    }
+    function openExportPanel(sel){
+      selection=sel;exportScale=defaultExportScale(sel);
+      selectionElement.hidden=false;exportPanel.hidden=false;
+      updateExportCoords(sel);
+      updateScaleButtons();
+    }
+    function startSelection(){
+      if(selecting)return cancelSelection();
+      if(exportAbort)exportAbort.abort();
+      selecting=true;selection=null;selectionAnchor=null;
+      screenshotButton.setAttribute?.('aria-pressed','true');
+      mapContainer.classList?.add('selecting');
+      setMapInteraction(false);
+      selectionElement.hidden=true;exportPanel.hidden=true;status.textContent='';
+    }
+    function cancelSelection(){
+      if(exportAbort)exportAbort.abort();
+      selecting=false;selection=null;selectionAnchor=null;
+      screenshotButton.setAttribute?.('aria-pressed','false');
+      mapContainer.classList?.remove('selecting');
+      setMapInteraction(true);
+      selectionElement.hidden=true;exportPanel.hidden=true;
+    }
+    function endSelection(){
+      if(!selection)return;
+      selecting=false;selectionAnchor=null;
+      screenshotButton.setAttribute?.('aria-pressed','false');
+      mapContainer.classList?.remove('selecting');
+      setMapInteraction(true);
+      openExportPanel(selection);
+    }
+    mapContainer.addEventListener?.('pointerdown',event=>{
+      if(!selecting||event.button!==0)return;
+      event.preventDefault();
+      const start=containerPoint(event);
+      selectionWorld=Math.floor((map.unproject([start.x,start.y]).lng+180)/360);
+      selectionAnchor={cell:pointerCell(event)};
+      selection=selectionBounds(selectionAnchor.cell,selectionAnchor.cell);
+      mapContainer.setPointerCapture?.(event.pointerId);
+      updateSelectionOverlay();
+    });
+    mapContainer.addEventListener?.('pointermove',event=>{
+      if(!selecting||!selectionAnchor)return;
+      selection=selectionBounds(selectionAnchor.cell,pointerCell(event));
+      updateSelectionOverlay();
+    });
+    mapContainer.addEventListener?.('pointerup',event=>{
+      if(!selecting||!selectionAnchor)return;
+      selection=selectionBounds(selectionAnchor.cell,pointerCell(event));
+      updateSelectionOverlay();
+      endSelection();
+    });
+    map.on('move',()=>{if(!selectionElement.hidden)updateSelectionOverlay()});
+    mapContainer.addEventListener?.('pointercancel',()=>{if(selecting)cancelSelection()});
+    document.addEventListener?.('keydown',event=>{if(event.key==='Escape'&&(selecting||!exportPanel.hidden))cancelSelection()});
+    screenshotButton.onclick=()=>{selecting?cancelSelection():startSelection()};
+    for(const {scale,button} of scaleButtons)button.onclick=()=>{if(button.disabled)return;exportScale=scale;updateScaleButtons()};
+    exportStart.onclick=()=>runExport();
+    exportCancel.onclick=()=>{if(exportAbort){exportAbort.abort();exportAbort=null;status.textContent='Export cancelled'}else cancelSelection()};
+    exportCopy.onclick=()=>copyCoordinates();
+
+    async function fetchExportTile(version,x,y,signal){
+      const url=tileURL(version,maxDataZoom,x,y);
+      const load=async attempt=>{
+        let response;
+        try{response=await fetch(url,{signal})}
+        catch(error){if(attempt<1&&error.name!=='AbortError')return load(attempt+1);throw error}
+        if(response.status===204)return null;
+        if(!response.ok){if(attempt<1)return load(attempt+1);throw new Error(`Tile ${url}: ${response.status}`)}
+        // No flipY here: the PNG is already north-up, and the compositor draws
+        // larger cell y higher (see the row maths below).
+        return decodePNG(new Uint8Array(await response.arrayBuffer()));
+      };
+      return load(0);
+    }
+    async function exportArea(sel,scale=defaultExportScale(sel),version=archiveVersion,signal,onProgress){
+      const {width,height}=selectionSize(sel),span=cellsPerTile(maxDataZoom),tiles=[];
+      for(let ty=floorDiv(sel.minY,span);ty<=floorDiv(sel.maxY,span);ty++)
+        for(let tx=floorDiv(sel.minX,span);tx<=floorDiv(sel.maxX,span);tx++)tiles.push({x:tx,y:ty});
+      let cursor=0,done=0;
+      const results=new Array(tiles.length);
+      const worker=async()=>{
+        while(cursor<tiles.length){
+          const index=cursor++,tile=tiles[index];
+          if(signal?.aborted)throw abortError();
+          try{results[index]=await fetchExportTile(version,tile.x,tile.y,signal)}
+          finally{onProgress?.(++done,tiles.length)}
+        }
+      };
+      await Promise.all(Array.from({length:Math.min(exportConcurrency,tiles.length)},worker));
+      if(signal?.aborted)throw abortError();
+      // North-up: the northernmost selected cell of a tile (cell y = tileY*span+span-1)
+      // is PNG row 0, and cell y = maxY is destination row 0.
+      const pixels=new Uint8Array(width*height*4);
+      for(let index=0;index<tiles.length;index++){
+        const tile=tiles[index],png=results[index];if(!png)continue;
+        if(png.width!==span||png.height!==span)throw new Error(`Tile ${tile.x}/${tile.y} is ${png.width}×${png.height}, expected ${span}×${span}`);
+        const gx0=Math.max(sel.minX,tile.x*span),gx1=Math.min(sel.maxX,(tile.x+1)*span-1);
+        const gy0=Math.max(sel.minY,tile.y*span),gy1=Math.min(sel.maxY,(tile.y+1)*span-1);
+        for(let gy=gy0;gy<=gy1;gy++){
+          const sourceRow=(span-1-(gy-tile.y*span))*span,destRow=(sel.maxY-gy)*width;
+          for(let gx=gx0;gx<=gx1;gx++){
+            const source=(sourceRow+gx-tile.x*span)*4,dest=(destRow+gx-sel.minX)*4;
+            pixels[dest]=png.pixels[source];pixels[dest+1]=png.pixels[source+1];
+            pixels[dest+2]=png.pixels[source+2];pixels[dest+3]=png.pixels[source+3];
+          }
+        }
+      }
+      const blob=await encodePNG(pixels,width,height,scale,signal);
+      if(signal?.aborted)throw abortError();
+      const label=versionLabels.get(String(version))??String(version);
+      const safeLabel=String(label).replace(/[^A-Za-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'')||'archive';
+      return {blob,pixels,width,height,filename:`geopixels-${safeLabel}-${sel.minX}_${sel.maxY}-${width}x${height}@${scale}x.png`};
+    }
+    function triggerDownload(blob,filename){
+      const objectURL=globalThis.URL?.createObjectURL?.(blob);
+      if(!objectURL)return null;
+      const link=document.createElement('a');link.href=objectURL;link.download=filename;link.click?.();
+      setTimeout(()=>globalThis.URL?.revokeObjectURL?.(objectURL),1000);
+      return link;
+    }
+    async function runExport(){
+      if(!selection||!archiveVersion||exportAbort)return;
+      const target={...selection},version=archiveVersion,scale=exportScale;
+      const controller=new AbortController();exportAbort=controller;
+      exportStart.disabled=true;exportCancel.textContent='Stop';status.textContent='Exporting…';
+      try{
+        // Workers that are still running after a failure or cancel must not
+        // write progress over the final message.
+        const {blob,filename}=await exportArea(target,scale,version,controller.signal,(done,total)=>{if(!controller.signal.aborted)status.textContent=done<total?`Exporting… ${done}/${total} tiles`:'Encoding…'});
+        if(controller.signal.aborted)return;
+        triggerDownload(blob,filename);
+        status.textContent=`Exported ${selectionSize(target).width} × ${selectionSize(target).height} px`;
+      }catch(error){
+        // One failed tile stops the other workers too (no orphan downloads).
+        controller.abort();
+        if(error.name==='AbortError'){status.textContent='Export cancelled';return}
+        status.textContent=error.message;
+      }finally{
+        if(exportAbort===controller)exportAbort=null;
+        exportStart.disabled=false;exportCancel.textContent='Cancel';
+      }
+    }
   </script>
 </body>
 </html>

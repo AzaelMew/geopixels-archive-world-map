@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const zlib = require('node:zlib');
 
 const bounds = (west, east, south = -1, north = 1) => ({
   getWest: () => west,
@@ -16,11 +17,188 @@ const deferred = () => {
   const promise = new Promise(done => { resolve = done; });
   return {promise, resolve};
 };
-const response = (status = 200) => ({
+const response = (status = 200, bytes) => ({
   status,
   ok: status >= 200 && status < 300,
   blob: async () => ({status}),
+  arrayBuffer: async () => bytes
+    ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+    : new ArrayBuffer(0),
 });
+const fixtureBytes = name => Buffer.from(PNG_FIXTURES[name].base64, 'base64');
+// Independent PNG reader for checking the viewer's encoder: zlib.crc32 is
+// Node's own implementation, not the viewer's table.
+function pngChunks(bytes) {
+  const chunks = [];
+  for (let at = 8; at + 12 <= bytes.length;) {
+    const length = bytes.readUInt32BE(at);
+    const type = bytes.toString('latin1', at + 4, at + 8);
+    chunks.push({
+      type,
+      body: bytes.subarray(at + 8, at + 8 + length),
+      crcOk: (zlib.crc32(bytes.subarray(at + 4, at + 8 + length)) >>> 0) === bytes.readUInt32BE(at + 8 + length),
+    });
+    at += 12 + length;
+  }
+  return chunks;
+}
+function pngHeader(bytes) {
+  const ihdr = pngChunks(bytes).find(chunk => chunk.type === 'IHDR').body;
+  return {width: ihdr.readUInt32BE(0), height: ihdr.readUInt32BE(4),
+    depth: ihdr[8], colourType: ihdr[9], interlace: ihdr[12]};
+}
+const pngRaw = bytes => zlib.inflateSync(Buffer.concat(
+  pngChunks(bytes).filter(chunk => chunk.type === 'IDAT').map(chunk => chunk.body)));
+
+// Real PNGs from a throwaway Go program using image/png with BestSpeed —
+// the same encoder storage.go storeTile uses. `opaque` is fully opaque so Go
+// writes colour type 2 (RGB); `alpha` has transparent pixels so it writes
+// colour type 6 (RGBA). `filters` is hand-built with one row per PNG filter
+// (None, Sub, Up, Average, Paeth) because Go's adaptive encoder only picks
+// Sub/Paeth here; `palette` is a hand-built colour type 3 PNG the decoder must
+// reject (the server never writes one). `rgba` is
+// the exact expected straight-alpha output.
+const PNG_FIXTURES = {
+  opaque: {
+    width: 7, height: 5, colourType: 2, depth: 8,
+    filters: [4, 4, 4, 1, 4],
+    rgba: [
+      0, 0, 0, 255, 7, 13, 29, 255, 14, 26, 58, 255, 21, 39, 87, 255, 28, 52, 116, 255,
+      35, 65, 145, 255, 42, 78, 174, 255, 49, 91, 203, 255, 56, 104, 232, 255, 63, 117,
+      5, 255, 70, 130, 34, 255, 77, 143, 63, 255, 84, 156, 92, 255, 91, 169, 121, 255,
+      98, 182, 150, 255, 105, 195, 179, 255, 112, 208, 208, 255, 119, 221, 237, 255,
+      126, 234, 10, 255, 133, 247, 39, 255, 140, 4, 68, 255, 147, 17, 97, 255, 154, 30,
+      126, 255, 161, 43, 155, 255, 168, 56, 184, 255, 175, 69, 213, 255, 182, 82, 242,
+      255, 189, 95, 15, 255, 196, 108, 44, 255, 203, 121, 73, 255, 210, 134, 102, 255,
+      217, 147, 131, 255, 224, 160, 160, 255, 231, 173, 189, 255, 238, 186, 218, 255],
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAAcAAAAFCAIAAAAG+GGPAAAAS0lEQVR4AQTAMQ3EMBQEUZ9kaaopDsCCMB5XwRRY' +
+    'n8jCyNtrLQwGg8Fg9rmDwWCxWOw+d7A4GAwW+3v/DwaDwWAw+9zBYrFYLM43AO4LFbqxSb0VAAAAAElFTkSuQmCC',
+  },
+  alpha: {
+    width: 7, height: 5, colourType: 6, depth: 8,
+    filters: [4, 4, 1, 1, 1],
+    rgba: [
+      0, 255, 0, 0, 11, 250, 3, 17, 22, 245, 6, 34, 33, 240, 9, 51, 44, 235, 12, 68, 55,
+      230, 15, 85, 66, 225, 18, 102, 77, 220, 21, 119, 88, 215, 24, 136, 99, 210, 27,
+      153, 110, 205, 30, 170, 121, 200, 33, 187, 132, 195, 36, 204, 143, 190, 39, 221,
+      154, 185, 42, 238, 165, 180, 45, 255, 176, 175, 48, 16, 187, 170, 51, 33, 198,
+      165, 54, 50, 209, 160, 57, 67, 220, 155, 60, 84, 231, 150, 63, 101, 242, 145, 66,
+      118, 253, 140, 69, 135, 8, 135, 72, 152, 19, 130, 75, 169, 30, 125, 78, 186, 41,
+      120, 81, 203, 52, 115, 84, 220, 63, 110, 87, 237, 74, 105, 90, 254, 85, 100, 93,
+      15, 96, 95, 96, 32, 107, 90, 99, 49, 118, 85, 102, 66],
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAAcAAAAFCAYAAACJmvbYAAAAOElEQVR4AWJh+M/AwP2bWRAbZvG9K1qOS5Jx1k6t' +
+    'd9h0cf9mFmR8Ps0+FZsEWNKkOOQOjINOAwYA8Q0qMGUAcWcAAAAASUVORK5CYII=',
+  },
+  filters: {
+    width: 5, height: 5, colourType: 6, depth: 8,
+    filters: [0, 1, 2, 3, 4],
+    rgba: [
+      0, 0, 0, 255, 40, 2, 30, 255, 80, 4, 60, 255, 120, 6, 90, 255, 160, 8, 120, 255,
+      3, 50, 30, 255, 43, 52, 60, 255, 83, 54, 90, 255, 123, 56, 120, 255, 163, 58, 150,
+      255, 6, 100, 60, 255, 46, 102, 90, 255, 86, 104, 120, 255, 126, 106, 150, 255,
+      166, 108, 180, 255, 9, 150, 90, 255, 49, 152, 120, 255, 89, 154, 150, 255, 129,
+      156, 180, 255, 169, 158, 210, 255, 12, 200, 120, 255, 52, 202, 150, 255, 92, 204,
+      180, 255, 132, 206, 210, 255, 172, 208, 240, 255],
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAAUAAAAFCAYAAACNbyblAAAAdklEQVR4nABpAJb/AAAAAP8oAh7/UAQ8/3gGWv+g' +
+    'CHj/AQMyHv8oAh4AKAIeACgCHgAoAh4AAgMyHgADMh4AAzIeAAMyHgADMh4AAwZkPIAWGh4AFhoeABYaHgAWGh4A' +
+    'BAMyHgADAh4AAwIeAAMCHgADAh4AAwA+Ow8kM/IkkgAAAABJRU5ErkJggg==',
+  },
+  // Hand-built palette PNG (colour type 3) with tRNS: one palette entry is
+  // fully transparent, one semi-transparent.
+  palette: {
+    width: 3, height: 2, colourType: 3, depth: 8,
+    filters: [0, 1],
+    rgba: [
+      10, 20, 30, 255, 200, 100, 50, 128, 5, 250, 120, 0,
+      5, 250, 120, 0, 200, 100, 50, 128, 10, 20, 30, 255],
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAMAAACqqpYoAAAACVBMVEUKFB7IZDIF+nikMPSwAAAAA3RSTlP/gAB/bWh4' +
+    'AAAAFUlEQVR4nAAIAPf/AAABAgEC//8DAAMfAgViwOrIAAAAAElFTkSuQmCC',
+  },
+  // 256x256 z13 tiles (span = 256): a solid background with one marker pixel
+  // whose exact RGBA the export tests assert. tile10 keeps alpha (colour
+  // type 6) so straight alpha survives the composite.
+  tile00: {
+    width: 256, height: 256, colourType: 2, depth: 8,
+    marker: {x: 255, y: 255, rgba: [200, 100, 50, 255]},
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAEE0lEQVR4AezTQREAIAwDQYZBDCIQgX81/fRTDdnE' +
+    'wu257y+z1G3lKz+y/D4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAFDs00EJ' +
+    'AAAIwECwf2hL6GNwrMJOemhMZarrqUoBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAARAEs+3RQAgAAAzEM5l/0VNyjECqhRKHOqsoqLQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAYAzgNdLhAo1HgAEABvgEYQrJXoEAAAAASUVORK5CYII=',
+  },
+  tile10: {
+    width: 256, height: 256, colourType: 6, depth: 8,
+    marker: {x: 0, y: 255, rgba: [50, 100, 200, 128]},
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAAAG00lEQVR4AezXMQ2AQBBE0WGDGEQgAv9mIJDQUNHP' +
+    'yzVr4N/krce+nUmW5Hlut7voHsELXvA9wX97n3v2Lb/lt/xdy/9+BCN+8Yu/M34EQAAEQAAEQAAEQAAEQAAEQAAE' +
+    'QAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAE' +
+    'QAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAE' +
+    'QAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAE' +
+    'QAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAE' +
+    'QAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAE' +
+    'QAAEQAAEQIAfBLjYr2MbAGEghqKf239nEGwQOsJTmhS+0pZe1Vkd9bzl/6weyMvL75OfezbeLIchMASG4PtDMMqv' +
+    '/Mr/z/IjAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIg' +
+    'AAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIg' +
+    'AAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIg' +
+    'AAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIg' +
+    'AAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIg' +
+    'AAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgAAIgwNYEuNivYxsAgRgGgCb77wxSEA0DJF9c9x1uHHNJ' +
+    'kjvJ9T7n39WfXQ7RCWSQQYbxDLVxdRRe4RV+p/D/vtfm70fHsfyW3/KPL/93CBAAARAAARAAARAAARAAARAAARAA' +
+    'ARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAA' +
+    'ARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAA' +
+    'ARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAA' +
+    'ARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAA' +
+    'ARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAAARAA' +
+    'ARAAARAAARAAARDgVAI87NexDYUwEANQ56b5Y/5RmI1FgkRGAIpTXiqXbmLdS5JkJhkr9svVsbTOOuv8TufqvF6G' +
+    'wBAYgmdDUPc3cgW4AlwBW14BCIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAA' +
+    'CIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAA' +
+    'CIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAA' +
+    'CIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAA' +
+    'CIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAA' +
+    'CIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAACIAAnxPg/B3/JCPrTVneJV8Cp/gRnuYB' +
+    'AwCWSF7cY2+KiwAAAABJRU5ErkJggg==',
+  },
+  tile0m1: {
+    width: 256, height: 256, colourType: 2, depth: 8,
+    marker: {x: 255, y: 0, rgba: [240, 30, 60, 255]},
+    base64:
+    'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAEIElEQVR4AezTMQ2AQBBE0ckFCdRUqDolKEIVFUpI' +
+    'CC0K5u1PVsG8ZT1mnKu867yH5Vt+3/K/9rkBAEAvgCTj/VJpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAADwA+Bhnw5KAABAAAaC/UNbQh+DYxV20kNjKlNdT1UKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAIApg2aeDEgAAGIhhMP+ip+IehVAJJQp1VlVWaREAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGMArxEOQRAwAPMaBem06KhoAAAAAElFTkSuQmCC',
+  },
+};
 
 function loadViewerFunctions(options = {}) {
   const html = fs.readFileSync('index.html', 'utf8');
@@ -30,13 +208,14 @@ function loadViewerFunctions(options = {}) {
   let zoom = options.zoom ?? 1;
   let currentBounds = options.bounds ?? bounds(-0.01, 0.01);
   const fetchCalls = [];
+  const fetchInits = [];
   const bitmapCloses = [];
   const bitmapCreates = [];
   let nextBitmapId = 1;
   const bitmapCloseCounts = new Map();
   const trackBitmap = async (...args) => {
     const id = nextBitmapId++;
-    bitmapCreates.push({id, cropped: args.length > 2});
+    bitmapCreates.push({id, cropped: args.length > 2, options: args[1]});
     return {id, width: 256, height: 256,
       close() { bitmapCloseCounts.set(id, (bitmapCloseCounts.get(id) || 0) + 1); bitmapCloses.push(id); }};
   };
@@ -44,16 +223,38 @@ function loadViewerFunctions(options = {}) {
   const controls = [];
   const createdElements = [];
   const elements = new Map();
+  const makeClassList = () => {
+    const names = new Set();
+    return {
+      add: (...list) => list.forEach(name => names.add(name)),
+      remove: (...list) => list.forEach(name => names.delete(name)),
+      contains: name => names.has(name),
+      toggle: (name, force) => {
+        const next = force === undefined ? !names.has(name) : !!force;
+        next ? names.add(name) : names.delete(name);
+        return next;
+      },
+      set: names,
+    };
+  };
   const elementFor = selector => {
     if (!elements.has(selector)) {
       elements.set(selector, {
-        value: '', textContent: '', title: '', checked: false,
+        value: '', textContent: '', title: '', checked: false, hidden: false, disabled: false,
+        style: {}, dataset: {}, attributes: {}, classList: makeClassList(),
         children: [], append(child) { this.children.push(child); },
+        addEventListener() {},
+        setAttribute(name, value) { this.attributes[name] = String(value); },
       });
     }
     return elements.get(selector);
   };
   const mapInstances = [];
+  const interaction = () => ({
+    enabled: true,
+    enable() { this.enabled = true; },
+    disable() { this.enabled = false; },
+  });
 
   class MockMap {
     constructor(mapOptions = {}) {
@@ -65,8 +266,21 @@ function loadViewerFunctions(options = {}) {
       this.options = mapOptions;
       this.events = new Map();
       this.layers = new Map();
+      this.dragPan = interaction();
+      this.boxZoom = interaction();
+      this.doubleClickZoom = interaction();
+      this.container = {
+        classList: makeClassList(),
+        listeners: new Map(),
+        addEventListener(type, handler) { this.listeners.set(type, handler); },
+        setPointerCapture() {},
+        getBoundingClientRect: () => ({left: 0, top: 0, width: 800, height: 600}),
+      };
       mapInstances.push(this);
     }
+    getContainer() { return this.container; }
+    unproject(point) { return {lng: point[0] / 100, lat: point[1] / 100}; }
+    project(lngLat) { return {x: lngLat[0] * 100, y: lngLat[1] * 100}; }
     addControl(control) {
       controls.push(control);
       if (control.onAdd) control.onAdd(this);
@@ -108,6 +322,9 @@ function loadViewerFunctions(options = {}) {
 
   const sandbox = {
     AbortController,
+    Blob,
+    CompressionStream,
+    DecompressionStream,
     URLSearchParams,
     clearTimeout() {},
     console: {...console, error() {}},
@@ -120,19 +337,37 @@ function loadViewerFunctions(options = {}) {
         }
       : (callback => { queueMicrotask(callback); return 1; }),
     createImageBitmap: options.createImageBitmap || trackBitmap,
+    navigator: options.navigator ?? {},
     document: {
       documentElement: {dataset: {}},
       querySelector: selector => elementFor(selector),
-      createElement: () => {
-        const element = {remove() {}};
+      addEventListener() {},
+      createElement: tag => {
+        const name = String(tag || '').toUpperCase();
+        // Export must never touch a canvas: Brave's farbling perturbs readback.
+        if (name === 'CANVAS' && options.forbidCanvas)
+          throw new Error('canvas must not be created for export');
+        const element = {tagName: name, remove() {}, style: {}, hidden: false, dataset: {}, classList: makeClassList()};
+        if (name === 'CANVAS') {
+          element.width = 0; element.height = 0; element.draws = [];
+          element.getContext = () => ({canvas: element, imageSmoothingEnabled: true,
+            drawImage(...args) { element.draws.push(args); }, clearRect() {}, fillRect() {},
+            getImageData() { throw new Error('getImageData must not be used for export'); }});
+          element.toBlob = () => { throw new Error('toBlob must not be used for export'); };
+        }
+        if (name === 'A') {
+          element.href = ''; element.download = '';
+          element.click = () => { element.clicked = true; };
+        }
         createdElements.push(element);
         return element;
       },
     },
-    fetch: async url => {
+    fetch: async (url, init) => {
       fetchCalls.push(url);
+      fetchInits.push({url, init});
       let value = fetchResponses.get(url);
-      if (typeof value === 'function') value = value(); // dynamic stub support
+      if (typeof value === 'function') value = value({url, init}); // dynamic stub support
       if (value instanceof Error) throw value;
       if (value?.then) return value;
       return value ?? response();
@@ -142,6 +377,7 @@ function loadViewerFunctions(options = {}) {
     maplibregl: {Map: MockMap, NavigationControl: class {}, Popup: MockPopup},
     PixelTileLayer: MockPixelTileLayer,
     localStorage: options.localStorage,
+    URL: {createObjectURL: blob => `blob:test/${blob?.size ?? 0}`, revokeObjectURL() {}},
   };
   const context = {
     ...sandbox,
@@ -171,11 +407,33 @@ function loadViewerFunctions(options = {}) {
       setLayer(layer){pixelTileLayer=layer},
       setState(version,level){archiveVersion=version;displayedLevel=level},
       getState(){return {displayedLevel,lastViewportSignature,refreshGeneration,archiveVersion}},
+      cellFromLngLat,
+      selectionBounds,
+      allowedScales,
+      defaultExportScale,
+      startSelection,
+      cancelSelection,
+      endSelection,
+      openExportPanel,
+      exportArea,
+      runExport,
+      triggerDownload,
+      decodePNG,
+      encodePNG,
+      coordinatesText,
+      copyCoordinates,
+      exportCoords,
+      exportCopy,
+      scaleButtons,
+      selectionElement,
+      exportPanel,
+      selectionState(){return {selecting,selection:selection?{...selection}:null,scale:exportScale}},
     };
   `, context);
   return {
     ...context.__viewerTest,
     fetchCalls,
+    fetchInits,
     fetchResponses,
     bitmapCloses,
     bitmapCreates,
@@ -234,7 +492,7 @@ test('native z13 transition remains at actual MapLibre zoom 10.5', () => {
 
 test('rendered credit uses the centrally defined application version', () => {
   const {appVersion, creditText} = loadViewerFunctions();
-  assert.equal(appVersion, '0.2.0');
+  assert.equal(appVersion, '0.3.0');
   assert.equal(creditText, `By Azael - V${appVersion}`);
 });
 
@@ -1601,4 +1859,335 @@ test('re-adding the pixel layer after a style swap re-uploads its tile quad', ()
   layer._quadUploaded = true; // first render uploaded the quad
   layer.onAdd({}, gl);        // MapLibre re-adds on setStyle without onRemove
   assert.equal(layer._quadUploaded, false, 'new zero-filled buffer would never get the quad');
+});
+
+test('selection clamps to 4096 cells per side and maps lng/lat to cells', () => {
+  const viewer = loadViewerFunctions();
+
+  const one = viewer.selectionBounds({x: 10, y: 20}, {x: 10, y: 20});
+  assert.equal(one.minX, 10); assert.equal(one.maxX, 10);
+  assert.equal(one.minY, 20); assert.equal(one.maxY, 20);
+  assert.equal(one.clamped, false);
+
+  const east = viewer.selectionBounds({x: 0, y: 0}, {x: 5000, y: -6000});
+  assert.equal(east.maxX, 4095);
+  assert.equal(east.minY, -4095);
+  assert.equal(east.clamped, true);
+  assert.equal(east.maxX - east.minX + 1, 4096);
+
+  const west = viewer.selectionBounds({x: 0, y: 0}, {x: -5000, y: 0});
+  assert.equal(west.minX, -4095);
+  assert.equal(west.clamped, true);
+
+  // Mercator conversion shares nativeTileRange's cell maths and clamps latitude.
+  const origin = viewer.cellFromLngLat({lng: 0, lat: 0});
+  assert.equal(origin.x, 0); assert.equal(origin.y, 0);
+  const polar = viewer.cellFromLngLat({lng: 0, lat: 89});
+  const edge = viewer.cellFromLngLat({lng: 0, lat: 85.05112878});
+  assert.equal(polar.y, edge.y);
+});
+
+test('scale choices above 16384 px are disabled and defaults stay low', () => {
+  const viewer = loadViewerFunctions();
+  const big = {minX: 0, maxX: 4095, minY: 0, maxY: 4095};
+  assert.deepEqual([...viewer.allowedScales(big)], [1, 2, 4]);
+  assert.equal(viewer.defaultExportScale(big), 1);
+  assert.deepEqual([...viewer.allowedScales({minX: 0, maxX: 2047, minY: 0, maxY: 2047})], [1, 2, 4, 8]);
+  assert.equal(viewer.defaultExportScale({minX: 0, maxX: 1023, minY: 0, maxY: 1023}), 4);
+  assert.equal(viewer.defaultExportScale({minX: 0, maxX: 1024, minY: 0, maxY: 1024}), 1);
+
+  viewer.openExportPanel(big);
+  assert.deepEqual(Array.from(viewer.scaleButtons, ({scale, button}) => ({scale, disabled: button.disabled})),
+    [{scale: 1, disabled: false}, {scale: 2, disabled: false}, {scale: 4, disabled: false}, {scale: 8, disabled: true}]);
+  assert.equal(viewer.selectionState().scale, 1);
+  viewer.scaleButtons[3].button.onclick(); // 8× disabled
+  assert.equal(viewer.selectionState().scale, 1);
+  viewer.scaleButtons[2].button.onclick();
+  assert.equal(viewer.selectionState().scale, 4);
+});
+
+test('decodes Go-encoded RGB/RGBA PNGs and every filter type pixel-exactly', async () => {
+  const viewer = loadViewerFunctions();
+
+  for (const name of ['opaque', 'alpha', 'filters']) {
+    const fixture = PNG_FIXTURES[name];
+    // Fixtures mirror what the server writes: Go's encoder picks colour type 2
+    // for fully opaque images and 6 once a pixel is transparent.
+    assert.equal(pngHeader(fixtureBytes(name)).colourType, fixture.colourType, `${name} colour type`);
+    const png = await viewer.decodePNG(fixtureBytes(name));
+    assert.equal(png.width, fixture.width);
+    assert.equal(png.height, fixture.height);
+    assert.deepEqual([...png.pixels], fixture.rgba, `${name} decoded differently`);
+  }
+
+  // Go only picked Sub/Paeth for these rows, so the hand-built fixture (one row
+  // per filter) is what proves None/Sub/Up/Average/Paeth all unfilter correctly.
+  assert.deepEqual(PNG_FIXTURES.filters.filters, [0, 1, 2, 3, 4]);
+  assert.ok(new Set(PNG_FIXTURES.opaque.filters).size > 1, 'Go fixture never exercised more than one filter');
+  assert.ok(new Set(PNG_FIXTURES.alpha.filters).size > 1, 'Go fixture never exercised more than one filter');
+
+  for (const name of ['tile00', 'tile10', 'tile0m1']) {
+    const {marker} = PNG_FIXTURES[name];
+    const png = await viewer.decodePNG(fixtureBytes(name));
+    assert.equal(png.width, 256);
+    assert.equal(png.height, 256);
+    const at = (marker.y * 256 + marker.x) * 4;
+    assert.deepEqual([...png.pixels.subarray(at, at + 4)], marker.rgba, `${name} marker pixel`);
+  }
+});
+
+test('decodePNG rejects PNGs it cannot decode exactly', async () => {
+  const viewer = loadViewerFunctions();
+  const source = fixtureBytes('opaque');
+
+  const badSignature = new Uint8Array(source);
+  badSignature[1] = 0;
+  await assert.rejects(() => viewer.decodePNG(badSignature), /Not a PNG/);
+  await assert.rejects(() => viewer.decodePNG(new Uint8Array(source.subarray(0, 20))), /Truncated PNG chunk/);
+
+  // IHDR body starts at byte 16: width, height, then bit depth at 24.
+  const deep = new Uint8Array(source);
+  deep[24] = 16;
+  await assert.rejects(() => viewer.decodePNG(deep), /Unsupported PNG: depth 16/);
+
+  const interlaced = new Uint8Array(source);
+  interlaced[28] = 1;
+  await assert.rejects(() => viewer.decodePNG(interlaced), /interlace 1/);
+
+  // The server never writes palette PNGs; one must fail loudly, not decode wrong.
+  await assert.rejects(() => viewer.decodePNG(fixtureBytes('palette')), /colour type 3/);
+});
+
+test('encodePNG upscales by nearest neighbour with valid CRCs and no canvas', async () => {
+  const viewer = loadViewerFunctions({forbidCanvas: true});
+  const width = 3;
+  const height = 2;
+  const scale = 3;
+  const pixels = new Uint8Array([
+    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0,
+    10, 20, 30, 40, 200, 150, 100, 255, 1, 2, 3, 128,
+  ]);
+
+  const blob = await viewer.encodePNG(pixels, width, height, scale);
+  assert.equal(blob.type, 'image/png');
+  const bytes = Buffer.from(await blob.arrayBuffer());
+
+  const chunks = pngChunks(bytes);
+  assert.deepEqual(chunks.map(chunk => chunk.type), ['IHDR', 'IDAT', 'IEND']);
+  assert.ok(chunks.every(chunk => chunk.crcOk), 'encoder wrote a bad chunk CRC');
+  assert.deepEqual(pngHeader(bytes), {width: width * scale, height: height * scale, depth: 8, colourType: 6, interlace: 0});
+
+  // Independent check: Node's zlib inflates the IDAT. The first copy of each
+  // source row is filter 0 with each pixel repeated `scale` times; the other
+  // copies are filter 2 (Up) with all-zero bytes, i.e. equal to the row above.
+  const raw = pngRaw(bytes);
+  const stride = width * scale * 4 + 1;
+  assert.equal(raw.length, height * scale * stride);
+  const expected = new Uint8Array(width * scale * height * scale * 4);
+  for (let y = 0; y < height * scale; y++) {
+    const repeat = y % scale !== 0;
+    assert.equal(raw[y * stride], repeat ? 2 : 0, `row ${y} filter`);
+    if (repeat) assert.ok(raw.subarray(y * stride + 1, (y + 1) * stride).every(byte => byte === 0), `row ${y} is not a pure Up repeat`);
+    for (let x = 0; x < width * scale; x++) {
+      const source = (Math.floor(y / scale) * width + Math.floor(x / scale)) * 4;
+      const dest = (y * width * scale + x) * 4;
+      expected.set(pixels.subarray(source, source + 4), dest);
+      if (!repeat) assert.deepEqual([...raw.subarray(y * stride + 1 + x * 4, y * stride + 5 + x * 4)],
+        [...pixels.subarray(source, source + 4)], `raw pixel ${x},${y}`);
+    }
+  }
+
+  // And the viewer's own decoder reads the same thing back (round-trip).
+  const decoded = await viewer.decodePNG(new Uint8Array(bytes));
+  assert.equal(decoded.width, width * scale);
+  assert.equal(decoded.height, height * scale);
+  assert.deepEqual([...decoded.pixels], [...expected]);
+  assert.equal(viewer.createdElements.filter(element => element.tagName === 'CANVAS').length, 0,
+    'encoding must not create a canvas');
+});
+
+test('exportArea composites decoded tiles north-up without touching a canvas', async () => {
+  const fetchResponses = new Map([
+    ['/tiles/v/13/0/-1.png?optional=1', response(200, fixtureBytes('tile0m1'))],
+    ['/tiles/v/13/1/-1.png?optional=1', response(204)],
+    ['/tiles/v/13/0/0.png?optional=1', response(200, fixtureBytes('tile00'))],
+    ['/tiles/v/13/1/0.png?optional=1', response(200, fixtureBytes('tile10'))],
+  ]);
+  const viewer = loadViewerFunctions({
+    fetchResponses,
+    forbidCanvas: true,
+    createImageBitmap() { throw new Error('export must not decode through createImageBitmap'); },
+  });
+
+  const progress = [];
+  const result = await viewer.exportArea({minX: 255, maxX: 256, minY: -1, maxY: 0}, 1, 'v',
+    undefined, (done, total) => progress.push(`${done}/${total}`));
+
+  assert.deepEqual([...viewer.fetchCalls].sort(), [
+    '/tiles/v/13/0/-1.png?optional=1',
+    '/tiles/v/13/0/0.png?optional=1',
+    '/tiles/v/13/1/-1.png?optional=1',
+    '/tiles/v/13/1/0.png?optional=1',
+  ]);
+  assert.equal(result.width, 2);
+  assert.equal(result.height, 2);
+  assert.equal(result.filename, 'geopixels-v-255_0-2x2@1x.png');
+  assert.equal(progress.at(-1), '4/4', 'progress never reported every tile');
+  // North row (cell y=0) is destination row 0: tile 0/0's bottom PNG row and
+  // tile 1/0's bottom PNG row. The 204 tile stays fully transparent, and the
+  // marker pixel's alpha (128) survives the composite untouched.
+  assert.deepEqual([...result.pixels], [
+    200, 100, 50, 255, 50, 100, 200, 128,
+    240, 30, 60, 255, 0, 0, 0, 0,
+  ]);
+  assert.equal(progress.length, 4);
+
+  const bytes = Buffer.from(await result.blob.arrayBuffer());
+  assert.deepEqual(pngHeader(bytes), {width: 2, height: 2, depth: 8, colourType: 6, interlace: 0});
+  assert.ok(pngChunks(bytes).every(chunk => chunk.crcOk));
+  const roundTrip = await viewer.decodePNG(new Uint8Array(bytes));
+  assert.deepEqual([...roundTrip.pixels], [...result.pixels]);
+  assert.equal(viewer.createdElements.filter(element => element.tagName === 'CANVAS').length, 0,
+    'export must not create a canvas');
+
+  // Scale 2 goes through the same streamed upscale: 2x2 pixels become 4x4.
+  const scaled = await viewer.exportArea({minX: 255, maxX: 256, minY: -1, maxY: 0}, 2, 'v');
+  const scaledBytes = Buffer.from(await scaled.blob.arrayBuffer());
+  assert.equal(scaled.filename, 'geopixels-v-255_0-2x2@2x.png');
+  assert.deepEqual(pngHeader(scaledBytes), {width: 4, height: 4, depth: 8, colourType: 6, interlace: 0});
+  const scaledPixels = (await viewer.decodePNG(new Uint8Array(scaledBytes))).pixels;
+  const block = (x, y) => (y * 4 + x) * 4;
+  for (const [x, y] of [[0, 0], [1, 0], [0, 1], [1, 1]])
+    assert.deepEqual([...scaledPixels.subarray(block(x, y), block(x, y) + 4)], [200, 100, 50, 255]);
+  for (const [x, y] of [[2, 0], [3, 1]])
+    assert.deepEqual([...scaledPixels.subarray(block(x, y), block(x, y) + 4)], [50, 100, 200, 128]);
+  for (const [x, y] of [[2, 2], [3, 3]])
+    assert.deepEqual([...scaledPixels.subarray(block(x, y), block(x, y) + 4)], [0, 0, 0, 0]);
+});
+
+test('encodePNG honours an abort signal before writing rows', async () => {
+  const viewer = loadViewerFunctions({forbidCanvas: true});
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(() => viewer.encodePNG(new Uint8Array(16), 2, 2, 1, controller.signal),
+    error => error.name === 'AbortError');
+});
+
+test('runExport downloads the canvas-free PNG under the archive version label', async () => {
+  const fetchResponses = new Map([
+    ['/tiles/v/13/0/0.png?optional=1', response(200, fixtureBytes('tile00'))],
+  ]);
+  const viewer = loadViewerFunctions({fetchResponses, forbidCanvas: true});
+  viewer.setState('v', 13);
+  viewer.openExportPanel({minX: 255, maxX: 255, minY: 0, maxY: 0});
+  await viewer.runExport();
+
+  assert.equal(viewer.elements.get('#status').textContent, 'Exported 1 × 1 px');
+  const link = viewer.createdElements.find(element => element.tagName === 'A');
+  assert.ok(link?.clicked, 'no download was triggered');
+  assert.equal(link.download, 'geopixels-v-255_0-1x1@4x.png');
+  assert.equal(viewer.selectionState().scale, 4);
+});
+
+test('export panel shows grid corner coordinates and copies them', async () => {
+  const writes = [];
+  const timers = [];
+  const viewer = loadViewerFunctions({
+    navigator: {clipboard: {writeText: async text => { writes.push(text); }}},
+    setTimeoutOverride: callback => { timers.push(callback); return timers.length; },
+  });
+  viewer.openExportPanel({minX: -2, maxX: 5, minY: 3, maxY: 9});
+  // North-west corner first, south-east second (one per line) — same numbers as
+  // the filename. Seven-digit negative coordinates share those two lines.
+  assert.equal(viewer.exportCoords.textContent, '-2,9\n5,3');
+  assert.equal(viewer.coordinatesText({minX: -2, maxX: 5, minY: 3, maxY: 9}), '-2,9 5,3');
+  viewer.openExportPanel({minX: -1234567, maxX: 623353, minY: -1234567, maxY: 170977});
+  assert.equal(viewer.exportCoords.textContent, '-1234567,170977\n623353,-1234567');
+  viewer.openExportPanel({minX: -2, maxX: 5, minY: 3, maxY: 9});
+
+  await viewer.exportCopy.onclick();
+  assert.deepEqual(writes, ['-2,9 5,3']);
+  assert.equal(viewer.exportCopy.textContent, 'Copied');
+  timers.forEach(callback => callback());
+  assert.equal(viewer.exportCopy.textContent, 'Copy', 'Copy label never came back');
+
+  // Insecure context (no clipboard) and a rejected write must both be harmless.
+  const noClipboard = loadViewerFunctions();
+  noClipboard.openExportPanel({minX: 0, maxX: 0, minY: 0, maxY: 0});
+  await noClipboard.exportCopy.onclick();
+  assert.equal(noClipboard.elements.get('#status').textContent, 'Could not copy coordinates');
+
+  const rejected = loadViewerFunctions({navigator: {clipboard: {writeText: async () => { throw new Error('denied'); }}}});
+  rejected.openExportPanel({minX: 0, maxX: 0, minY: 0, maxY: 0});
+  await rejected.exportCopy.onclick();
+  assert.equal(rejected.elements.get('#status').textContent, 'Could not copy coordinates');
+});
+
+test('a clamped selection overlay shows the exported area, not the pointer', () => {
+  const viewer = loadViewerFunctions();
+  const container = viewer.mapInstances[0].container;
+  const pointer = (type, clientX, clientY) => container.listeners.get(type)({button: 0, pointerId: 1, clientX, clientY, preventDefault() {}});
+  viewer.startSelection();
+  pointer('pointerdown', 0, 0);
+  pointer('pointermove', 800, 0); // ~35k cells east: far past the 4096 limit
+  pointer('pointerup', 800, 0);
+  const {selection} = viewer.selectionState();
+  assert.equal(selection.maxX - selection.minX + 1, 4096);
+  const width = parseFloat(viewer.selectionElement.style.width);
+  const expected = 4096 * 25 / 6378137 * 180 / Math.PI * 100; // mock project: 100 px per degree
+  assert.ok(Math.abs(width - expected) < 0.5, `overlay ${width}px, want ${expected}px`);
+  assert.equal(viewer.exportPanel.hidden, false);
+});
+
+test('a failing tile aborts the other tile downloads and keeps its error visible', async () => {
+  const hanging = ({init}) => new Promise((resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})));
+  });
+  // 2x1 tiles: tile 0/0 fails twice (no retry left), tile 1/0 never answers.
+  const fetchResponses = new Map([
+    ['/tiles/v/13/0/0.png?optional=1', response(500)],
+    ['/tiles/v/13/1/0.png?optional=1', hanging],
+  ]);
+  const viewer = loadViewerFunctions({fetchResponses});
+  viewer.setState('v', 13);
+  viewer.openExportPanel({minX: 0, maxX: 300, minY: 0, maxY: 0});
+  await viewer.runExport();
+  const other = viewer.fetchInits.find(({url}) => url.includes('/13/1/0.png'));
+  assert.ok(other, 'second tile was never requested');
+  assert.equal(other.init.signal.aborted, true, 'the other download kept running');
+  await new Promise(resolve => setTimeout(resolve, 0)); // let aborted workers report
+  assert.match(viewer.elements.get('#status').textContent, /Tile .*500/);
+  assert.equal(viewer.elements.get('#export-start').disabled, false);
+});
+
+test('cancel aborts in-flight export tiles and restores map interaction', async () => {
+  const fetchResponses = new Map([
+    ['/tiles/v/13/0/0.png?optional=1', ({init}) => new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})));
+    })],
+  ]);
+  const viewer = loadViewerFunctions({fetchResponses});
+  const map = viewer.mapInstances[0];
+  viewer.setState('v', 13);
+
+  viewer.startSelection();
+  assert.equal(map.dragPan.enabled, false);
+  assert.equal(map.boxZoom.enabled, false);
+  assert.equal(map.doubleClickZoom.enabled, false);
+  assert.equal(viewer.selectionElement.hidden, true);
+
+  viewer.openExportPanel({minX: 0, maxX: 0, minY: 0, maxY: 0});
+  const running = viewer.runExport();
+  await spinUntil(() => viewer.fetchCalls.length > 0, 'export never requested a tile');
+
+  viewer.cancelSelection();
+  assert.equal(map.dragPan.enabled, true);
+  assert.equal(map.boxZoom.enabled, true);
+  assert.equal(map.doubleClickZoom.enabled, true);
+  assert.equal(viewer.selectionState().selecting, false);
+  await running;
+  assert.equal(viewer.fetchInits[0].init.signal.aborted, true);
+  assert.equal(viewer.selectionElement.hidden, true);
+  assert.equal(viewer.exportPanel.hidden, true);
+  assert.equal(viewer.elements.get('#status').textContent, 'Export cancelled');
 });
