@@ -43,13 +43,47 @@ function loadViewerFunctions(options = {}) {
   const fetchResponses = options.fetchResponses ?? new Map();
   const controls = [];
   const createdElements = [];
+  const elements = new Map();
+  const elementFor = selector => {
+    if (!elements.has(selector)) {
+      elements.set(selector, {
+        value: '', textContent: '', title: '', checked: false,
+        children: [], append(child) { this.children.push(child); },
+      });
+    }
+    return elements.get(selector);
+  };
+  const mapInstances = [];
 
   class MockMap {
-    constructor() { this.events = new Map(); }
+    constructor(mapOptions = {}) {
+      // Mimic MapLibre: LngLat throws on non-finite center/zoom, which would
+      // kill the whole inline script before anything renders.
+      const center = mapOptions.center || [];
+      if (![mapOptions.zoom, ...center].every(Number.isFinite))
+        throw new Error('Invalid LngLat object: non-finite center/zoom');
+      this.options = mapOptions;
+      this.events = new Map();
+      this.layers = new Map();
+      mapInstances.push(this);
+    }
     addControl(control) {
       controls.push(control);
       if (control.onAdd) control.onAdd(this);
     }
+    addLayer(layer) { this.layers.set(layer.id, layer); }
+    getLayer(id) { return this.layers.get(id); }
+    // MapLibre drops every style layer on a style swap; style.load is what
+    // brings the pixel layer back.
+    setStyle(url, styleOptions) {
+      this.styles = this.styles || [];
+      this.styles.push({url, options: styleOptions});
+      this.styleURL = url;
+      this.styleOptions = styleOptions;
+      this.layers.clear();
+    }
+    setProjection() {}
+    getCenter() { return {lng: 0, lat: 0}; }
     on(name, handler) { this.events.set(name, handler); }
     getZoom() { return zoom; }
     getBounds() { return currentBounds; }
@@ -61,7 +95,8 @@ function loadViewerFunctions(options = {}) {
     addTo() { return this; }
   }
   class MockPixelTileLayer {
-    constructor() {
+    constructor(id) {
+      this.id = id;
       this.tiles = new Map();
       this.map = {triggerRepaint() {}};
     }
@@ -86,7 +121,8 @@ function loadViewerFunctions(options = {}) {
       : (callback => { queueMicrotask(callback); return 1; }),
     createImageBitmap: options.createImageBitmap || trackBitmap,
     document: {
-      querySelector: () => ({}),
+      documentElement: {dataset: {}},
+      querySelector: selector => elementFor(selector),
       createElement: () => {
         const element = {remove() {}};
         createdElements.push(element);
@@ -102,9 +138,10 @@ function loadViewerFunctions(options = {}) {
       return value ?? response();
     },
     history: {replaceState() {}},
-    location: {pathname: '/', search: ''},
+    location: {pathname: '/', search: options.search ?? ''},
     maplibregl: {Map: MockMap, NavigationControl: class {}, Popup: MockPopup},
     PixelTileLayer: MockPixelTileLayer,
+    localStorage: options.localStorage,
   };
   const context = {
     ...sandbox,
@@ -120,6 +157,12 @@ function loadViewerFunctions(options = {}) {
       scheduleTileRefresh,
       performRefresh,
       prefetchNextLevel,
+      setDetail(value){detailBias=value},
+      getDetail(){return detailBias},
+      mapStyleURL,
+      lowPowerInput,
+      tileBudget,
+      detailInput,
       appVersion: typeof appVersion==='undefined'?null:appVersion,
       creditText: credit.textContent,
       setZoom(value){zoomForTest(value)},
@@ -127,7 +170,7 @@ function loadViewerFunctions(options = {}) {
       setTargets(tiles){visibleNativeTiles=()=>tiles},
       setLayer(layer){pixelTileLayer=layer},
       setState(version,level){archiveVersion=version;displayedLevel=level},
-      getState(){return {displayedLevel,lastViewportSignature,refreshGeneration}},
+      getState(){return {displayedLevel,lastViewportSignature,refreshGeneration,archiveVersion}},
     };
   `, context);
   return {
@@ -138,7 +181,10 @@ function loadViewerFunctions(options = {}) {
     bitmapCreates,
     bitmapCloseCounts,
     MockPixelTileLayer,
+    document: context.document,
     createdElements,
+    elements,
+    mapInstances,
   };
 }
 
@@ -188,8 +234,60 @@ test('native z13 transition remains at actual MapLibre zoom 10.5', () => {
 
 test('rendered credit uses the centrally defined application version', () => {
   const {appVersion, creditText} = loadViewerFunctions();
-  assert.equal(appVersion, '0.1.2');
+  assert.equal(appVersion, '0.2.0');
   assert.equal(creditText, `By Azael - V${appVersion}`);
+});
+
+test('non-numeric lng/lat/zoom fall back to the default view instead of throwing', () => {
+  // MapLibre's LngLat throws on NaN, which used to kill the whole script and
+  // leave a blank page for ?lat=abc links.
+  const bad = loadViewerFunctions({search: '?lng=abc&lat=def&zoom=NaN'});
+  assert.deepEqual([...bad.mapInstances[0].options.center], [0, 0]);
+  assert.equal(bad.mapInstances[0].options.zoom, 1);
+  assert.equal(bad.mapInstances[0].options.container, 'map');
+
+  const blank = loadViewerFunctions({search: '?lng=&lat=&zoom='});
+  assert.deepEqual([...blank.mapInstances[0].options.center], [0, 0]);
+  assert.equal(blank.mapInstances[0].options.zoom, 1);
+
+  const good = loadViewerFunctions({search: '?lng=-20.5&lat=10.25&zoom=5.5'});
+  assert.deepEqual([...good.mapInstances[0].options.center], [-20.5, 10.25]);
+  assert.equal(good.mapInstances[0].options.zoom, 5.5);
+
+  // MapLibre also throws for |lat|>90, so an out-of-range share link has to clamp.
+  for (const search of ['?lat=95', '?lat=-200']) {
+    const outOfRange = loadViewerFunctions({search});
+    const lat = outOfRange.mapInstances[0].options.center[1];
+    assert.ok(lat >= -85 && lat <= 85, `${search} produced out-of-range latitude ${lat}`);
+  }
+});
+
+test('unknown ?version falls back to the latest loaded version and starts its tiles', async () => {
+  const versions = [
+    {id: '2026-01-01', label: '2026-01-01', eventCount: 10},
+    {id: '2026-02-01', label: '2026-02-01', eventCount: 20},
+  ];
+  const fetchResponses = new Map([
+    ['/api/versions', {status: 200, ok: true, json: async () => versions}],
+  ]);
+
+  // ?version=999 matches no option: the old code set select.value='' so
+  // archiveVersion became '' and every tile refresh bailed out forever.
+  const viewer = loadViewerFunctions({search: '?version=999', fetchResponses});
+  await viewer.mapInstances[0].events.get('load')();
+  assert.equal(viewer.elements.get('#version').value, '2026-02-01');
+  assert.equal(viewer.getState().archiveVersion, '2026-02-01',
+    'archiveVersion stayed empty after an unknown ?version');
+  await spinUntil(() => viewer.fetchCalls.some(url => url.startsWith('/tiles/2026-02-01/')),
+    'fallback version never requested any tiles');
+
+  // A known id is still honoured.
+  const matched = loadViewerFunctions({search: '?version=2026-01-01', fetchResponses});
+  await matched.mapInstances[0].events.get('load')();
+  assert.equal(matched.elements.get('#version').value, '2026-01-01');
+  assert.equal(matched.getState().archiveVersion, '2026-01-01');
+  await spinUntil(() => matched.fetchCalls.some(url => url.startsWith('/tiles/2026-01-01/')),
+    'requested version never requested any tiles');
 });
 
 test('native z13 starts first and exposes z12 transitional coverage while it loads', async () => {
@@ -1359,4 +1457,148 @@ test('completed settle triggers the next-level prefetch', async () => {
   const calls = viewer.fetchCalls;
   assert.equal(calls.at(-1), '/tiles/v/9/1/1.png?optional=1', 'prefetch must start after the visible levels');
   assert.ok(calls.indexOf('/tiles/v/8/1/1.png?optional=1') < calls.length - 1, 'detail level was not loaded before prefetch');
+});
+
+test('panning keeps the detail level already on screen', async () => {
+  const viewer = loadViewerFunctions({zoom: 7.4});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', 8);
+  viewer.setTargets([{x: 1, y: 1, world: 0}]);
+
+  viewer.scheduleTileRefresh(false);
+  await spinUntil(() => viewer.fetchCalls.length > 0, 'pan never refreshed');
+  assert.equal(viewer.fetchCalls[0], '/tiles/v/8/1/1.png?optional=1', 'pan dropped to the coarser moving level');
+});
+
+test('zooming into a new level still uses the coarse moving level first', async () => {
+  const viewer = loadViewerFunctions({zoom: 8.4});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', 8);
+  viewer.setTargets([{x: 1, y: 1, world: 0}]);
+
+  viewer.scheduleTileRefresh(false);
+  await spinUntil(() => viewer.fetchCalls.length > 0, 'zoom never refreshed');
+  assert.equal(viewer.fetchCalls[0], '/tiles/v/8/1/1.png?optional=1');
+});
+
+test('detail bias moves full resolution down to zoom 8.5 within the tile budget', () => {
+  const viewer = loadViewerFunctions({zoom: 8.5, bounds: bounds(-0.01, 0.01, -0.01, 0.01)});
+  assert.equal(viewer.settledDataLevel(), 9);
+  viewer.setDetail(2);
+  assert.equal(viewer.settledDataLevel(), 13);
+  assert.equal(viewer.movingDataLevel(), 13);
+});
+
+test('detail bias steps down instead of loading thousands of tiles', () => {
+  const viewer = loadViewerFunctions({zoom: 8.5, bounds: bounds(-5, 5, -5, 5)});
+  viewer.setDetail(2);
+  const level = viewer.settledDataLevel();
+  assert.ok(level < 13, `budget should refuse z13 for a 10-degree view, got z${level}`);
+  assert.ok(level >= 9, `budget must never go coarser than the unbiased level, got z${level}`);
+});
+
+test('detail preference is restored from and saved to localStorage, never the URL', () => {
+  const store = new Map([['geopixels-archive:detail', '1.5']]);
+  const localStorage = {
+    getItem: key => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+    removeItem: key => store.delete(key),
+  };
+  const viewer = loadViewerFunctions({zoom: 9, localStorage, bounds: bounds(-0.01, 0.01, -0.01, 0.01)});
+  assert.equal(viewer.getDetail(), 1.5);
+  assert.equal(viewer.settledDataLevel(), 13, 'zoom 9 + 1.5 should reach full resolution');
+
+  viewer.detailInput.value = '0';
+  viewer.detailInput.oninput();
+  assert.equal(viewer.getDetail(), 0);
+  assert.equal(store.has('geopixels-archive:detail'), false);
+
+  viewer.detailInput.value = '2';
+  viewer.detailInput.oninput();
+  assert.equal(store.get('geopixels-archive:detail'), '2');
+});
+
+test('unavailable localStorage falls back to normal detail', () => {
+  const localStorage = {getItem() { throw new Error('denied'); }};
+  const viewer = loadViewerFunctions({localStorage});
+  assert.equal(viewer.getDetail(), 0);
+});
+
+test('theme follows a stored choice and picks the matching basemap style', () => {
+  const store = new Map([['geopixels-archive:theme', 'dark']]);
+  const localStorage = {getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value)};
+  assert.equal(loadViewerFunctions({localStorage}).mapStyleURL(), '/map-style-dark.json');
+  assert.equal(loadViewerFunctions().mapStyleURL(), '/map-style.json');
+});
+
+test('theme button swaps the basemap style and re-adds the pixel layer', async () => {
+  const store = new Map([['geopixels-archive:theme', 'light']]);
+  const localStorage = {
+    getItem: key => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+    removeItem: key => store.delete(key),
+  };
+  const versions = [{id: 'v1', label: '2026-01-01', eventCount: 1}];
+  const fetchResponses = new Map([
+    ['/api/versions', {status: 200, ok: true, json: async () => versions}],
+  ]);
+  const viewer = loadViewerFunctions({localStorage, fetchResponses});
+  const map = viewer.mapInstances[0];
+  await map.events.get('load')();
+  const layer = map.getLayer('pixel-tiles');
+  assert.ok(layer, 'load should add the pixel layer');
+  assert.equal(viewer.mapStyleURL(), '/map-style.json');
+
+  viewer.elements.get('#theme').onclick();
+  const swap = map.styles.at(-1);
+  assert.equal(swap.url, '/map-style-dark.json', 'theme button must load the matching style');
+  assert.deepEqual({...swap.options}, {diff: false}, 'a full style reload has to skip diffing');
+  assert.equal(store.get('geopixels-archive:theme'), 'dark');
+  assert.equal(viewer.document.documentElement.dataset.theme, 'dark');
+  assert.equal(map.getLayer('pixel-tiles'), undefined, 'a style swap drops the pixel layer');
+
+  // The new style's load event has to put the layer back and restart the tiles.
+  viewer.setBounds(bounds(0.02, 0.05));
+  const fetchesBefore = viewer.fetchCalls.length;
+  map.events.get('style.load')();
+  assert.equal(map.getLayer('pixel-tiles'), layer, 'style.load must re-add the pixel layer');
+  await spinUntil(() => viewer.fetchCalls.length > fetchesBefore,
+    'style.load never restarted the tile refresh');
+});
+
+test('low power lowers the tile budget, skips prefetch and is remembered', () => {
+  const store = new Map();
+  const localStorage = {getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value)};
+  const viewer = loadViewerFunctions({zoom: 7.4, localStorage});
+  const layer = new viewer.MockPixelTileLayer();
+  viewer.setLayer(layer);
+  viewer.setState('v', 8);
+  viewer.setTargets([{x: 1, y: 1, world: 0}]);
+  assert.equal(viewer.tileBudget(), 1000);
+
+  viewer.lowPowerInput.checked = true;
+  viewer.lowPowerInput.onchange();
+  assert.equal(viewer.tileBudget(), 400);
+  assert.equal(store.get('geopixels-archive:low-power'), '1');
+  const before = viewer.fetchCalls.length;
+  viewer.prefetchNextLevel();
+  assert.equal(viewer.fetchCalls.length, before, 'low power must not prefetch');
+
+  assert.equal(loadViewerFunctions({localStorage}).tileBudget(), 400, 'stored choice not restored');
+});
+
+test('re-adding the pixel layer after a style swap re-uploads its tile quad', () => {
+  const source = fs.readFileSync('pixel-tile-layer.js', 'utf8');
+  const context = {};
+  vm.runInNewContext(`${source}\nglobalThis.Layer = PixelTileLayer;`, context);
+  const gl = new Proxy({}, {get: (_, name) => (
+    ['getShaderParameter', 'getProgramParameter'].includes(name) ? () => true :
+    typeof name === 'string' && /^[A-Z_0-9]+$/.test(name) ? 1 : () => ({}))});
+  const layer = new context.Layer();
+  layer.onAdd({}, gl);
+  layer._quadUploaded = true; // first render uploaded the quad
+  layer.onAdd({}, gl);        // MapLibre re-adds on setStyle without onRemove
+  assert.equal(layer._quadUploaded, false, 'new zero-filled buffer would never get the quad');
 });

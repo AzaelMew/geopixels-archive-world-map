@@ -31,18 +31,24 @@ func colorIntToRGBA(value int32) color.NRGBA {
 	return color.NRGBA{R: uint8(value >> 16), G: uint8(value >> 8), B: uint8(value), A: 255}
 }
 
-func majority4(values ...color.NRGBA) color.NRGBA {
-	counts := map[color.NRGBA]int{}
-	for _, value := range values {
-		if value.A != 0 {
-			counts[value]++
-		}
-	}
+func majority4(a, b, c, d color.NRGBA) color.NRGBA {
+	values := [4]color.NRGBA{a, b, c, d}
 	best := color.NRGBA{}
 	bestCount := 0
 	for _, value := range values {
-		if value.A != 0 && counts[value] > bestCount {
-			best, bestCount = value, counts[value]
+		if value.A == 0 {
+			continue
+		}
+		// Transparent values never equal a non-transparent one, so the A check is implicit.
+		count := 0
+		for _, other := range values {
+			if other == value {
+				count++
+			}
+		}
+		// Strict > keeps the earliest argument on a tie.
+		if count > bestCount {
+			best, bestCount = value, count
 		}
 	}
 	return best
@@ -84,11 +90,10 @@ type Event struct {
 }
 
 type Dump struct {
-	Label           string
-	LastModifiedMin int64
-	DeclaredCount   int
-	Width, Height   int
-	Events          []Event
+	Label         string
+	DeclaredCount int
+	Width, Height int
+	Events        []Event
 }
 
 func ReadDump(dir string, limit int) (*Dump, error) {
@@ -100,12 +105,13 @@ func ReadDump(dir string, limit int) (*Dump, error) {
 	if err != nil || count < 0 {
 		return nil, fmt.Errorf("invalid metadata count %q", meta["count"])
 	}
+	declaredCount := count
+	if limit > 0 && limit < count {
+		count = limit
+	}
 	base, err := strconv.ParseInt(meta["lastmod_min"], 10, 64)
 	if err != nil {
 		return nil, fmt.Errorf("invalid metadata lastmod_min %q", meta["lastmod_min"])
-	}
-	if limit > 0 && limit < count {
-		count = limit
 	}
 
 	columns := make([][]uint32, 4)
@@ -133,12 +139,11 @@ func ReadDump(dir string, limit int) (*Dump, error) {
 		}
 	}
 	return &Dump{
-		Label:           strings.TrimPrefix(filepath.Base(filepath.Clean(dir)), "dump_"),
-		LastModifiedMin: base,
-		DeclaredCount:   mustAtoi(meta["count"]),
-		Width:           width,
-		Height:          height,
-		Events:          events,
+		Label:         strings.TrimPrefix(filepath.Base(filepath.Clean(dir)), "dump_"),
+		DeclaredCount: declaredCount,
+		Width:         width,
+		Height:        height,
+		Events:        events,
 	}, nil
 }
 
@@ -188,9 +193,4 @@ func readPackedWebP(path string, count int) ([]uint32, int, int, error) {
 		values[i] = binary.LittleEndian.Uint32(img.Pix[offset:offset+4]) - uint32(1<<31)
 	}
 	return values, width, height, nil
-}
-
-func mustAtoi(value string) int {
-	n, _ := strconv.Atoi(value)
-	return n
 }

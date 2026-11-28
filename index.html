@@ -5,24 +5,76 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>GeoPixels archive</title>
   <link rel="icon" href="/favicon.ico">
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.9.0/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.9.0/dist/maplibre-gl.css" integrity="sha384-gNYNsUmuZqDYiT3gbirWTV5K7rt71RoveS/yXAaU09d4ZUmeDVTD3XoqB6uJAIFR" crossorigin="anonymous">
   <style>
     html,body,#map{height:100%;margin:0} body{font:14px system-ui,sans-serif}
-    #controls{position:absolute;z-index:2;top:10px;left:10px;display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:6px;background:#fffffff0;box-shadow:0 1px 5px #0005}
-    select{font:inherit;max-width:220px} #status{color:#555;font-variant-numeric:tabular-nums}
+    :root{--panel-bg:#ffffffee;--panel-fg:#1d2433;--muted:#6b7280;--faint:#9aa3b2;--field-bg:#fff;--field-border:#d5d9e0;--field-hover:#9aa3b2;--accent:#3b82f6;--panel-shadow:0 4px 18px #0003,0 0 0 1px #0000000d;color-scheme:light}
+    :root[data-theme=dark]{--panel-bg:#1b1f27ee;--panel-fg:#e6e8ee;--muted:#9aa3b2;--faint:#6b7280;--field-bg:#232833;--field-border:#3a4150;--field-hover:#5b6578;--accent:#60a5fa;--panel-shadow:0 4px 18px #0009,0 0 0 1px #ffffff14;color-scheme:dark}
+    #controls{position:absolute;z-index:2;top:10px;left:10px;display:flex;flex-direction:column;gap:12px;width:248px;padding:14px 16px;border-radius:12px;background:var(--panel-bg);backdrop-filter:blur(8px);box-shadow:var(--panel-shadow);color:var(--panel-fg);box-sizing:border-box}
+    .brand-row{display:flex;align-items:center;justify-content:space-between}
+    .brand{font-size:15px;font-weight:700;letter-spacing:.01em} .brand span{font-weight:500;color:var(--muted)}
+    #theme{display:grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--field-border);border-radius:8px;background:var(--field-bg);color:var(--muted);cursor:pointer;transition:border-color .15s,color .15s}
+    #theme:hover{border-color:var(--field-hover);color:var(--panel-fg)} #theme:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px #3b82f633}
+    #theme svg{width:16px;height:16px} #theme .sun,:root[data-theme=dark] #theme .moon{display:none} :root[data-theme=dark] #theme .sun{display:block}
+    .field{display:flex;flex-direction:column;gap:6px}
+    .field-label{display:flex;justify-content:space-between;align-items:baseline;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+    .field-label output{font-size:12px;letter-spacing:0;text-transform:none;color:var(--panel-fg);font-variant-numeric:tabular-nums}
+    #version{appearance:none;-webkit-appearance:none;width:100%;font:inherit;font-size:13px;padding:8px 32px 8px 10px;border:1px solid var(--field-border);border-radius:8px;color:inherit;cursor:pointer;text-overflow:ellipsis;
+      background:var(--field-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa3b2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 12px center;transition:border-color .15s,box-shadow .15s}
+    #version:hover{border-color:var(--field-hover)} #version:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px #3b82f633}
+    #detail{width:100%;margin:2px 0 0;accent-color:var(--accent);cursor:pointer}
+    .ticks{display:flex;justify-content:space-between;font-size:10px;color:var(--faint);font-variant-numeric:tabular-nums}
+    .switch{display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none}
+    .switch input{position:absolute;opacity:0;width:1px;height:1px}
+    .switch .track{position:relative;flex:none;width:32px;height:18px;border-radius:9px;background:var(--field-border);transition:background .15s}
+    .switch .track::after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0004;transition:transform .15s}
+    .switch input:checked+.track{background:var(--accent)} .switch input:checked+.track::after{transform:translateX(14px)}
+    .switch input:focus-visible+.track{box-shadow:0 0 0 3px #3b82f633}
+    .switch-text{display:flex;flex-direction:column;font-size:13px;font-weight:600} .switch-text small{font-size:11px;font-weight:400;color:var(--muted)}
+    .hint{font-size:11px;line-height:1.35;color:var(--muted)} .hint:empty{display:none}
+    #status{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums} #status:empty{display:none}
     #credit{display:flex;align-items:center;height:23px;padding:0 8px;border-radius:12px;background:#000c;color:#e1e3e9;box-sizing:border-box}
     .context-link{color:#111;font-weight:600;text-decoration:none;white-space:nowrap}
   </style>
 </head>
 <body>
   <div id="map"></div>
-  <div id="controls"><strong>GeoPixels</strong><label>Version <select id="version"></select></label><span id="status">Loading…</span></div>
-  <script src="https://unpkg.com/maplibre-gl@5.9.0/dist/maplibre-gl.js"></script>
+  <div id="controls">
+    <div class="brand-row">
+      <div class="brand">GeoPixels <span>archive</span></div>
+      <button id="theme" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      </button>
+    </div>
+    <label class="field"><span class="field-label">Version</span><select id="version"></select></label>
+    <label class="field"><span class="field-label">Full resolution from <output id="detail-value">zoom 10.5</output></span>
+      <input id="detail" type="range" min="0" max="2" step="0.5" value="0">
+      <span class="ticks"><span>10.5</span><span>10</span><span>9.5</span><span>9</span><span>8.5</span></span>
+      <span class="hint" id="detail-hint"></span></label>
+    <label class="switch"><input id="low-power" type="checkbox"><span class="track" aria-hidden="true"></span>
+      <span class="switch-text">Low power<small>Fewer tiles, no prefetch</small></span></label>
+    <span id="status">Loading…</span>
+  </div>
+  <script src="https://unpkg.com/maplibre-gl@5.9.0/dist/maplibre-gl.js" integrity="sha384-81ppUWZZO+pveTPk4qU9cZuScEFULHfuOMHVJHFZ7xVBlWQTG1zsPrVIMGAl1WMb" crossorigin="anonymous"></script>
   <script src="/pixel-tile-layer.js"></script>
   <script>
-    const appVersion='0.1.2';
+    const appVersion='0.2.0';
     const gridSize=25,tileSize=256,maxDataZoom=13,earthRadius=6378137,mercatorHalfWorld=Math.PI*earthRadius;
     const params=new URLSearchParams(location.search);
+    // Bad/half-written share links (?lat=abc) must not become NaN: MapLibre's
+    // LngLat throws on non-finite values and takes the whole viewer down.
+    const numberParam=(name,fallback)=>{
+      const raw=params.get(name);
+      if(raw===null||raw.trim()==='')return fallback;
+      const value=Number(raw);
+      return Number.isFinite(value)?value:fallback;
+    };
+    // Preferences: storage can throw (private mode), and a missing key must read
+    // as null so both theme and low-power fall back to their defaults.
+    const readPref=key=>{try{return globalThis.localStorage?.getItem(key)??null}catch{return null}};
+    const writePref=(key,value)=>{try{value==null?globalThis.localStorage?.removeItem(key):globalThis.localStorage?.setItem(key,value)}catch{}};
+    const clamp=(value,min,max)=>Math.max(min,Math.min(max,value));
     const select=document.querySelector('#version'),status=document.querySelector('#status');
     let pixelTileLayer=null,archiveVersion=null,refreshGeneration=0,displayedLevel=null,lastViewportSignature='',activeRefresh=null;
     const maxCachedTiles=256;
@@ -33,12 +85,20 @@
     const missingTiles=new Set();
     const inFlightTiles=new Map();
     let usageTick=0,moveRefreshTimer=0,retryTimer=0;
-    const map=new maplibregl.Map({container:'map',center:[+(params.get('lng')||0),+(params.get('lat')||0)],zoom:+(params.get('zoom')||1),renderWorldCopies:true,dragRotate:false,style:'/map-style.json'});
+    // Theme: stored choice wins, otherwise follow the OS. Dark swaps both the
+    // panel colours and the basemap style (GeoPixels' own Dark Matter style).
+    const themeStorageKey='geopixels-archive:theme';
+    const storedTheme=readPref(themeStorageKey);
+    let theme=storedTheme==='dark'||storedTheme==='light'?storedTheme:(globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches?'dark':'light');
+    const mapStyleURL=()=>theme==='dark'?'/map-style-dark.json':'/map-style.json';
+    const applyTheme=()=>{if(document.documentElement)document.documentElement.dataset.theme=theme};
+    applyTheme();
+    // MapLibre throws for |lat|>90, so a hand-edited ?lat=95 link must clamp.
+    const map=new maplibregl.Map({container:'map',center:[numberParam('lng',0),clamp(numberParam('lat',0),-85,85)],zoom:numberParam('zoom',1),renderWorldCopies:true,dragRotate:false,style:mapStyleURL()});
     map.addControl(new maplibregl.NavigationControl());
     const credit=document.createElement('div');credit.id='credit';credit.className='maplibregl-ctrl';credit.textContent=`By Azael - V${appVersion}`;
     map.addControl({onAdd:()=>credit,onRemove:()=>credit.remove()},'bottom-left');
 
-    const clamp=(value,min,max)=>Math.max(min,Math.min(max,value));
     const cellsPerTile=z=>tileSize*Math.pow(2,maxDataZoom-z);
     const lngToMercatorX=lng=>clamp(lng/180*mercatorHalfWorld,-mercatorHalfWorld,mercatorHalfWorld);
     const latToMercatorY=lat=>{
@@ -62,19 +122,26 @@
       const [minX,minY]=tileFor(Math.min(west,east),south),[maxX,maxY]=tileFor(Math.max(west,east),north);
       return {minX,maxX,minY,maxY};
     }
-    function visibleNativeTiles(bounds,z){
-      const tiles=[],west=bounds.getWest(),east=bounds.getEast()<west?bounds.getEast()+360:bounds.getEast();
-      const firstWorld=Math.floor((bounds.getWest()+180)/360),lastWorld=Math.floor((east+180)/360);
-      for(let world=firstWorld;world<=lastWorld;world++){
-        const offset=world*360,worldWest=-180+offset,worldEast=180+offset;
-        const localBounds={
-          getWest:()=>Math.max(west,worldWest)-offset,
-          getEast:()=>Math.min(east,worldEast)-offset,
+    // A viewport can span several world copies (renderWorldCopies), and each one
+    // is a shifted copy of the same [-180,180) slice. One walker keeps
+    // visibleNativeTiles and countNativeTiles on identical maths; count must
+    // stay allocation-light because it runs on every move event.
+    function eachWorldTileRange(bounds,z,visit){
+      const west=bounds.getWest(),east=bounds.getEast()<west?bounds.getEast()+360:bounds.getEast();
+      for(let world=Math.floor((west+180)/360);world<=Math.floor((east+180)/360);world++){
+        const offset=world*360;
+        visit(world,nativeTileRange({
+          getWest:()=>Math.max(west,offset-180)-offset,
+          getEast:()=>Math.min(east,offset+180)-offset,
           getSouth:()=>bounds.getSouth(),getNorth:()=>bounds.getNorth()
-        };
-        const range=nativeTileRange(localBounds,z);
-        for(let x=range.minX;x<=range.maxX;x++)for(let y=range.minY;y<=range.maxY;y++)tiles.push({x,y,world});
+        },z));
       }
+    }
+    function visibleNativeTiles(bounds,z){
+      const tiles=[];
+      eachWorldTileRange(bounds,z,(world,range)=>{
+        for(let x=range.minX;x<=range.maxX;x++)for(let y=range.minY;y<=range.maxY;y++)tiles.push({x,y,world});
+      });
       return tiles;
     }
     function prioritizeNativeTiles(tiles,z,bounds){
@@ -99,8 +166,46 @@
         .map(([lng,lat])=>[lng+world*360,lat]);
     }
     const nativeZoomThreshold=10.5;
-    const movingDataLevel=(zoom=map.getZoom())=>zoom>=nativeZoomThreshold?maxDataZoom:clamp(Math.floor(zoom),0,maxDataZoom);
-    const settledDataLevel=(zoom=map.getZoom())=>zoom>=nativeZoomThreshold?maxDataZoom:clamp(movingDataLevel(zoom)+1,0,maxDataZoom);
+    // Detail bias: users can pull full resolution (and every coarser level)
+    // in from zoom 10.5 down to 8.5. All level/threshold logic reads
+    // viewZoom(); only the URL keeps the raw camera zoom. A biased level is
+    // only used while the viewport fits detailTileBudget tiles, otherwise it
+    // steps down toward the unbiased level (z13 at zoom 8.5 on a 1440p screen
+    // would be ~4400 tiles: ~1 GiB of textures and a minute of cold loading).
+    const maxDetailBias=2,detailTileBudget=1000,lowPowerTileBudget=400;
+    // Low power: smaller tile budget and no prefetch. Defaults on for touch or
+    // low-memory devices until the user picks; stored per device.
+    const lowPowerStorageKey='geopixels-archive:low-power';
+    const storedLowPower=readPref(lowPowerStorageKey);
+    let lowPower=storedLowPower==='1'||(storedLowPower!=='0'&&
+      (globalThis.matchMedia?.('(pointer: coarse)').matches||(globalThis.navigator?.deviceMemory??8)<=4));
+    const tileBudget=()=>lowPower?lowPowerTileBudget:detailTileBudget;
+    // Per-device preference (screen/GPU dependent), so it lives in
+    // localStorage, not in shareable URLs. Storage can throw (privacy modes).
+    const detailStorageKey='geopixels-archive:detail';
+    const readStoredDetail=()=>+readPref(detailStorageKey)||0;
+    const storeDetail=value=>writePref(detailStorageKey,value?String(value):null);
+    let detailBias=clamp(Math.round(readStoredDetail()*2)/2,0,maxDetailBias);
+    const viewZoom=()=>map.getZoom()+detailBias;
+    const rawMovingLevel=zoom=>zoom>=nativeZoomThreshold?maxDataZoom:clamp(Math.floor(zoom),0,maxDataZoom);
+    const rawSettledLevel=zoom=>zoom>=nativeZoomThreshold?maxDataZoom:clamp(rawMovingLevel(zoom)+1,0,maxDataZoom);
+    function countNativeTiles(bounds,z){
+      let count=0;
+      eachWorldTileRange(bounds,z,(world,range)=>{count+=(range.maxX-range.minX+1)*(range.maxY-range.minY+1)});
+      return count;
+    }
+    function budgetedLevel(level,zoom,floorLevel){
+      // zoom may be ahead of the camera (prefetch asks for zoom+1): the view
+      // there covers 1/4 the area per zoom step.
+      const areaScale=Math.pow(4,viewZoom()-zoom);
+      while(level>floorLevel&&countNativeTiles(map.getBounds(),level)*areaScale>tileBudget())level--;
+      return level;
+    }
+    const movingDataLevel=(zoom=viewZoom())=>detailBias?budgetedLevel(rawMovingLevel(zoom),zoom,rawMovingLevel(zoom-detailBias)):rawMovingLevel(zoom);
+    const settledDataLevel=(zoom=viewZoom())=>detailBias?budgetedLevel(rawSettledLevel(zoom),zoom,rawSettledLevel(zoom-detailBias)):rawSettledLevel(zoom);
+    // Panning (or zooming within the same detail level) keeps the level that
+    // is already on screen instead of dropping to the coarser moving level.
+    const gestureDataLevel=()=>{const settled=settledDataLevel();return displayedLevel===settled?settled:movingDataLevel()};
     function viewportSignature(z=movingDataLevel()){
       return `${archiveVersion}/${z}/`+visibleNativeTiles(map.getBounds(),z).map(({x,y,world})=>`${x}/${y}@${world}`).join(',');
     }
@@ -111,7 +216,7 @@
         // call refreshTiles directly, so they keep their current attempt count.
         cancelNativeRetry();nativeRetryAttempt=0;
         if(moveRefreshTimer){clearTimeout(moveRefreshTimer);moveRefreshTimer=0}
-        const version=archiveVersion,coarseZ=movingDataLevel(),coarseSignature=viewportSignature(coarseZ);
+        const version=archiveVersion,coarseZ=gestureDataLevel(),coarseSignature=viewportSignature(coarseZ);
         const coarse=activeRefresh&&activeRefresh.signature===coarseSignature?
           activeRefresh.promise.then(complete=>complete?true:
             version===archiveVersion&&coarseSignature===viewportSignature(coarseZ)&&refreshTiles(coarseZ,true)):
@@ -123,12 +228,12 @@
           // regions complete, so they never enter this path. Completed coarse
           // settles still fall through to the split detail pass below.
           if(!complete){
-            if(version===archiveVersion&&coarseSignature===viewportSignature(coarseZ)&&coarseZ===maxDataZoom&&map.getZoom()>=nativeZoomThreshold)scheduleNativeRetry(coarseZ);
+            if(version===archiveVersion&&coarseSignature===viewportSignature(coarseZ)&&coarseZ===maxDataZoom&&viewZoom()>=nativeZoomThreshold)scheduleNativeRetry(coarseZ);
             return;
           }
           if(version!==archiveVersion||coarseSignature!==viewportSignature(coarseZ))return;
           const detailZ=settledDataLevel();
-          if(detailZ===coarseZ)return;
+          if(detailZ===coarseZ){prefetchNextLevel();return}
           refreshTiles(detailZ,false).then(detailComplete=>{
             if(detailComplete&&version===archiveVersion&&coarseSignature===viewportSignature(coarseZ))prefetchNextLevel();
           });
@@ -138,9 +243,9 @@
       if(moveRefreshTimer)return;
       moveRefreshTimer=setTimeout(()=>{
         moveRefreshTimer=0;
-        const z=movingDataLevel(),signature=viewportSignature(z);
+        const z=gestureDataLevel(),signature=viewportSignature(z);
         if(signature===lastViewportSignature)return;
-        refreshTiles(z,z===maxDataZoom&&map.getZoom()>=nativeZoomThreshold);
+        refreshTiles(z,z===maxDataZoom&&viewZoom()>=nativeZoomThreshold);
       },moveRefreshDelayMs);
     }
 
@@ -151,9 +256,9 @@
     function scheduleNativeRetry(detailZ){
       cancelNativeRetry();
       if(lastViewportSignature===viewportSignature(detailZ)){nativeRetryAttempt=0;return} // completed
-      if(detailZ!==maxDataZoom||map.getZoom()<nativeZoomThreshold)return;
+      if(detailZ!==maxDataZoom||viewZoom()<nativeZoomThreshold)return;
       if(nativeRetryAttempt>=nativeRetryMaxAttempts)return;
-      const epoch=nativeRetryEpoch,version=archiveVersion,signature=viewportSignature(detailZ),zoom=map.getZoom();
+      const epoch=nativeRetryEpoch,version=archiveVersion,signature=viewportSignature(detailZ),zoom=viewZoom();
       retryTimer=setTimeout(async()=>{
         retryTimer=0;
         // ponytail: retry identity is its own epoch, decoupled from
@@ -161,11 +266,11 @@
         // design and must not look like external invalidation. In-flight
         // sharing + supersede-by-signature still dedupe redundant calls.
         if(epoch!==nativeRetryEpoch||version!==archiveVersion)return;
-        if(zoom!==map.getZoom()||map.getZoom()<nativeZoomThreshold||settledDataLevel()!==detailZ)return;
+        if(zoom!==viewZoom()||viewZoom()<nativeZoomThreshold||settledDataLevel()!==detailZ)return;
         if(signature!==viewportSignature(detailZ))return;
         const complete=await refreshTiles(detailZ,true);
         if(epoch!==nativeRetryEpoch||version!==archiveVersion)return;
-        if(zoom!==map.getZoom()||signature!==viewportSignature(detailZ)||settledDataLevel()!==detailZ)return;
+        if(zoom!==viewZoom()||signature!==viewportSignature(detailZ)||settledDataLevel()!==detailZ)return;
         if(complete){nativeRetryAttempt=0;return}
         nativeRetryAttempt++;
         scheduleNativeRetry(detailZ);
@@ -204,8 +309,8 @@
       return {getWest:()=>midLng-halfLng,getEast:()=>midLng+halfLng,getSouth:()=>latFor(midY-halfY),getNorth:()=>latFor(midY+halfY)};
     }
     function prefetchNextLevel(){
-      if(!pixelTileLayer||!archiveVersion)return;
-      const zoom=map.getZoom();
+      if(!pixelTileLayer||!archiveVersion||lowPower)return;
+      const zoom=viewZoom();
       if(settledDataLevel(zoom)>=maxDataZoom)return;
       const version=archiveVersion,z=settledDataLevel(zoom+1);
       const region=centralBounds(map.getBounds(),prefetchRegionScale);
@@ -327,7 +432,7 @@
 
     async function loadTargetTile(version,z,x,y,world,generation,fetches,visible,background,allowFallback,stage,coverageReady){
       const key=`${version}/${z}/${x}/${y}@${world}`,fallbackKey=`fallback/${version}/${z}/${x}/${y}@${world}`;
-      const retainMissingFallback=z===maxDataZoom&&map.getZoom()>=nativeZoomThreshold;
+      const retainMissingFallback=z===maxDataZoom&&viewZoom()>=nativeZoomThreshold;
       if(touchLoadedTile(key,visible,stage)){
         if(pixelTileLayer.hasTile(fallbackKey)){pixelTileLayer.removeTile(fallbackKey);tileUsage.delete(fallbackKey)}
         if(coverageReady)coverageReady(key);
@@ -412,7 +517,7 @@
         }
         // ponytail: never report a failed native tile as done just because z12 covered it;
         // recording completion would suppress all retries of that tile.
-        const failedNative=first.error&&z===maxDataZoom&&map.getZoom()>=nativeZoomThreshold;
+        const failedNative=first.error&&z===maxDataZoom&&viewZoom()>=nativeZoomThreshold;
         if(failedNative){
           // ponytail: native failure must not cancel its z12 fallback — the
           // delayed fallback result becomes visible coverage (kept retriable),
@@ -446,7 +551,7 @@
       }
       // ponytail: never report a failed native tile as done just because z12 covered it;
       // recording completion would suppress all retries of that tile.
-      const nativeFailed=result=>!!(result&&result.error&&z===maxDataZoom&&map.getZoom()>=nativeZoomThreshold);
+      const nativeFailed=result=>!!(result&&result.error&&z===maxDataZoom&&viewZoom()>=nativeZoomThreshold);
       const fallbackApplied=applyFallback(first);
       const detailResult=await detailPromise;
       if(await applyDetail(detailResult))return true;
@@ -472,7 +577,7 @@
       const fetches=new Map(),visible=new Set(),background=[];
       const settledCoverage=new Set();
       const bounds=map.getBounds(),targets=prioritizeNativeTiles(visibleNativeTiles(bounds,z),z,bounds);
-      const progressiveNative=z===maxDataZoom&&map.getZoom()>=nativeZoomThreshold;
+      const progressiveNative=z===maxDataZoom&&viewZoom()>=nativeZoomThreshold;
       // ponytail: transitional groups use z12 (one level under the native
       // target) instead of displayedLevel — a z11 parent spans 16 z13 children,
       // so one slow child could withhold 15 ready siblings; z12 regions cap
@@ -612,6 +717,38 @@
       params.set('version',archiveVersion);history.replaceState(null,'',`${location.pathname}?${params}`);
       scheduleTileRefresh(true);
     }
+    const detailInput=document.querySelector('#detail'),detailValue=document.querySelector('#detail-value'),detailHint=document.querySelector('#detail-hint');
+    function updateDetailHint(){
+      if(!detailBias||!map.getBounds){detailHint.textContent='';return}
+      const wanted=rawSettledLevel(viewZoom()),got=settledDataLevel();
+      detailHint.textContent=got<wanted?`Showing z${got} here instead of z${wanted}: that would need ~${countNativeTiles(map.getBounds(),wanted).toLocaleString()} tiles (limit ${tileBudget()}${lowPower?', low power':''}). Zoom in or shrink the window.`:'';
+    }
+    function showDetail(){
+      detailInput.value=String(detailBias);
+      detailValue.textContent=`zoom ${(nativeZoomThreshold-detailBias).toFixed(1)}`;
+    }
+    showDetail();
+    const lowPowerInput=document.querySelector('#low-power');
+    lowPowerInput.checked=lowPower;
+    lowPowerInput.onchange=()=>{
+      lowPower=!!lowPowerInput.checked;
+      writePref(lowPowerStorageKey,lowPower?'1':'0');
+      if(lowPower)abortPrefetches();
+      scheduleTileRefresh(true);updateDetailHint();
+    };
+    document.querySelector('#theme').onclick=()=>{
+      theme=theme==='dark'?'light':'dark';applyTheme();
+      writePref(themeStorageKey,theme);
+      // diff:false forces a full reload so style.load re-adds the pixel layer.
+      map.setStyle(mapStyleURL(),{diff:false});
+    };
+    detailInput.oninput=()=>{
+      const next=clamp(Math.round(+detailInput.value*2)/2,0,maxDetailBias);
+      if(next===detailBias)return;
+      detailBias=next;showDetail();
+      storeDetail(detailBias);
+      abortPrefetches();scheduleTileRefresh(true);updateDetailHint();
+    };
     function updateUrl(){
       const center=map.getCenter();params.set('lng',center.lng.toFixed(6));params.set('lat',center.lat.toFixed(6));params.set('zoom',map.getZoom().toFixed(2));
       history.replaceState(null,'',`${location.pathname}?${params}`);
@@ -628,13 +765,21 @@
       try{
         const response=await fetch('/api/versions'),versions=await response.json();
         if(!versions.length)throw new Error('No versions ingested');
-        for(const version of versions){const option=document.createElement('option');option.value=version.id;option.textContent=`${version.label} (${version.eventCount.toLocaleString()} events)`;select.append(option)}
-        select.value=params.get('version')||versions.at(-1).id;showVersion(select.value);select.onchange=()=>showVersion(select.value);status.textContent='';
+        const compactCount=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1});
+        const versionName=label=>{
+          const date=new Date(label);
+          return Number.isNaN(date.getTime())?label:date.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+        };
+        for(const version of versions){const option=document.createElement('option');option.value=version.id;option.textContent=`${versionName(version.label)} · ${compactCount.format(version.eventCount)} events`;option.title=`${version.label} (${version.eventCount.toLocaleString()} events)`;select.append(option)}
+        const requestedVersion=params.get('version');
+        const initialVersion=(versions.find(version=>String(version.id)===requestedVersion)||versions.at(-1)).id;
+        select.value=initialVersion;showVersion(initialVersion);select.onchange=()=>showVersion(select.value);status.textContent='';updateDetailHint();
       }catch(error){status.textContent=error.message}
     });
     map.on('move',()=>scheduleTileRefresh(false));
     map.on('moveend',()=>scheduleTileRefresh(true));
     map.on('moveend',updateUrl);
+    map.on('moveend',updateDetailHint);
   </script>
 </body>
 </html>

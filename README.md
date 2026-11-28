@@ -65,4 +65,7 @@ cp data/archive.db data/archive.backup.db
 
 No source dump re-ingestion is required.
 
+Stop `serve` before running `rebuild-tiles`: a running server keeps returning immutable `204` responses for tiles being rebuilt, which Cloudflare caches for a year.
+Purge the Cloudflare cache after restarting the server.
+
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream licences.

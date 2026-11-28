@@ -22,6 +22,9 @@ var pixelTileLayerJS []byte
 //go:embed geopixels-style.json
 var geopixelsStyle []byte
 
+//go:embed geopixels-style-dark.json
+var geopixelsDarkStyle []byte
+
 //go:embed favicon.ico
 var faviconICO []byte
 
@@ -89,16 +92,20 @@ func NewHandler(archive *Archive) http.Handler {
 		scrubStyleProxyHeaders(r.Header)
 		styleAssets.ServeHTTP(w, r)
 	})
-	mux.HandleFunc("GET /map-style.json", func(w http.ResponseWriter, r *http.Request) {
-		scheme := "http"
-		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
-			scheme = "https"
+	serveMapStyle := func(style []byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			scheme := "http"
+			if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+				scheme = "https"
+			}
+			proxyBase := scheme + "://" + r.Host + "/geopixels-style/"
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = w.Write([]byte(rewriteMapStyle(string(style), proxyBase)))
 		}
-		proxyBase := scheme + "://" + r.Host + "/geopixels-style/"
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write([]byte(rewriteMapStyle(string(geopixelsStyle), proxyBase)))
-	})
+	}
+	mux.HandleFunc("GET /map-style.json", serveMapStyle(geopixelsStyle))
+	mux.HandleFunc("GET /map-style-dark.json", serveMapStyle(geopixelsDarkStyle))
 	mux.HandleFunc("GET /pixel-tile-layer.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -106,32 +113,12 @@ func NewHandler(archive *Archive) http.Handler {
 	})
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "image/x-icon")
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", immutableTileCacheControl)
 		_, _ = w.Write(faviconICO)
 	})
 	mux.HandleFunc("GET /api/versions", func(w http.ResponseWriter, _ *http.Request) {
-		rows, err := archive.DB.Query(`SELECT id,label,timestamp,source,event_count,declared_count,deletion_count
-			FROM versions ORDER BY timestamp,id`)
-		if err != nil {
-			http.Error(w, "database error", http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-		versions := []Version{}
-		for rows.Next() {
-			var version Version
-			if err := rows.Scan(&version.ID, &version.Label, &version.Timestamp, &version.Source, &version.EventCount, &version.DeclaredCount, &version.Deletions); err != nil {
-				http.Error(w, "database error", http.StatusInternalServerError)
-				return
-			}
-			versions = append(versions, version)
-		}
-		if err := rows.Err(); err != nil {
-			http.Error(w, "database error", http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(versions)
+		_ = json.NewEncoder(w).Encode(archive.Versions())
 	})
 	mux.HandleFunc("GET /tiles/{version}/{z}/{x}/{file}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -159,17 +146,10 @@ func NewHandler(archive *Archive) http.Handler {
 			return
 		}
 		if errors.Is(err, sql.ErrNoRows) {
-			if r.URL.Query().Get("optional") == "1" {
-				versionExists, queryErr := archive.versionExists(version)
-				if queryErr != nil {
-					http.Error(w, "database error", http.StatusInternalServerError)
-					return
-				}
-				if versionExists {
-					w.Header().Set("Cache-Control", immutableTileCacheControl)
-					w.WriteHeader(http.StatusNoContent)
-					return
-				}
+			if r.URL.Query().Get("optional") == "1" && archive.versionExists(version) {
+				w.Header().Set("Cache-Control", immutableTileCacheControl)
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
 			http.NotFound(w, r)
 			return

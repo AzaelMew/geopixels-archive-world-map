@@ -1,5 +1,4 @@
-// Copied from https://geopixels.net/js/pixel-tile-layer.js (MIT; owner permission).
-const HOLE_TEXEL = new Uint8Array([0, 0, 0, 0]);
+// Copied from https://geopixels.net/js/pixel-tile-layer.js (MIT; owner permission). (unused holes API removed)
 
 const PIXEL_TILE_VERT = `
 attribute vec2 a_pos;   // mercator coords (0..1)
@@ -55,9 +54,6 @@ class PixelTileLayer {
         // tileKey -> { tex, w, h, west, east, north, south, verts }
         this.tiles = new Map();
 
-        // tileKey -> Set<"x,y">
-        this.holes = new Map();
-
         // tunables
         this.softness = 1.0;
         this.opacity = 1.0;
@@ -108,6 +104,9 @@ class PixelTileLayer {
         this.buffer = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(16), gl.DYNAMIC_DRAW);
+        // The fresh buffer is all zeros: the unit quad must be re-uploaded even
+        // when the layer is re-added (style swap) without onRemove resetting it.
+        this._quadUploaded = false;
     }
 
     onRemove(map, gl) {
@@ -160,20 +159,6 @@ class PixelTileLayer {
             west = Math.min(west, lng); east = Math.max(east, lng);
             south = Math.min(south, lat); north = Math.max(north, lat);
         }
-        //entry.west = west; entry.east = east; entry.south = south; entry.north = north;
-
-        //const M = maplibregl.MercatorCoordinate;
-        //const tl = M.fromLngLat({ lng: west, lat: north });
-        //const br = M.fromLngLat({ lng: east, lat: south });
-
-        //// triangle strip: TL, BL, TR, BR
-        //entry.verts = new Float32Array([
-        //    tl.x, tl.y, 0, 1,
-        //    tl.x, br.y, 0, 0,
-        //    br.x, tl.y, 1, 1,
-        //    br.x, br.y, 1, 0
-        //]);
-
 
         entry.west = west; entry.east = east; entry.south = south; entry.north = north;
 
@@ -195,9 +180,6 @@ class PixelTileLayer {
             1, 0, 1, 1,
             1, 1, 1, 0
         ]);
-
-        entry.key = tileKey;
-        this._applyHoles(entry);
 
         if (this.map) this.map.triggerRepaint();
     }
@@ -287,67 +269,6 @@ class PixelTileLayer {
             gl.uniform1f(this.uTexels, texelsPerPixel);
 
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        }
-    }
-
-
-
-
-    getHoles(tileKey) {
-        let s = this.holes.get(tileKey);
-        if (!s) { s = new Set(); this.holes.set(tileKey, s); }
-        return s;
-    }
-
-    /**
-     * Write a single texel. rgba must be PREMULTIPLIED — the
-     * UNPACK_PREMULTIPLY_ALPHA_WEBGL flag does not apply to ArrayBufferView
-     * uploads, only to DOM/ImageBitmap sources.
-     */
-    setTexel(tileKey, x, y, rgba) {
-        const gl = this.gl;
-        const e = this.tiles.get(tileKey);
-        if (!gl || !e || !e.tex) return false;               // texture not resident
-        if (x < 0 || y < 0 || x >= e.w || y >= e.h) return false;
-
-        gl.bindTexture(gl.TEXTURE_2D, e.tex);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-        if (this.map) this.map.triggerRepaint();
-        return true;
-    }
-
-    /** Register a hole and punch it. Un-registering does NOT restore the
-     *  pixel — the caller owns the source image, so restoring is its job. */
-    addHole(tileKey, x, y) {
-        this.getHoles(tileKey).add(x + ',' + y);
-        this.setTexel(tileKey, x, y, HOLE_TEXEL);
-    }
-
-    removeHole(tileKey, x, y) {
-        const s = this.holes.get(tileKey);
-        if (s) {
-            s.delete(x + ',' + y);
-            if (s.size === 0) this.holes.delete(tileKey);
-        }
-    }
-
-    clearHoles(tileKey) {
-        if (tileKey === undefined) this.holes.clear();
-        else this.holes.delete(tileKey);
-    }
-
-    _applyHoles(entry) {
-        const s = this.holes.get(entry.key);
-        if (!s || s.size === 0) return;
-
-        const gl = this.gl;
-        gl.bindTexture(gl.TEXTURE_2D, entry.tex);
-        for (const k of s) {
-            const i = k.indexOf(',');
-            const x = +k.slice(0, i);
-            const y = +k.slice(i + 1);
-            if (x < 0 || y < 0 || x >= entry.w || y >= entry.h) continue;
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, HOLE_TEXEL);
         }
     }
 }

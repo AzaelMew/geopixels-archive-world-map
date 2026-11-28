@@ -161,7 +161,7 @@ func TestServingTileReadsReuseStartupFormatValidation(t *testing.T) {
 	}
 }
 
-func TestServingHandlerUsesStartupVersionSnapshotForMissingTiles(t *testing.T) {
+func TestServingHandlerPicksUpLateVersionsAfterRefreshInterval(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "archive.db")
 	writer, err := OpenArchive(dbPath)
 	if err != nil {
@@ -199,7 +199,78 @@ func TestServingHandlerUsesStartupVersionSnapshotForMissingTiles(t *testing.T) {
 	unknown := httptest.NewRecorder()
 	handler.ServeHTTP(unknown, httptest.NewRequest(http.MethodGet, "/tiles/999/13/1/1.png?optional=1", nil))
 	if unknown.Code != http.StatusNotFound || unknown.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("version added after startup returned status=%d cache-control=%q, want no-store 404", unknown.Code, unknown.Header().Get("Cache-Control"))
+		t.Fatalf("version added within the refresh interval returned status=%d cache-control=%q, want no-store 404", unknown.Code, unknown.Header().Get("Cache-Control"))
+	}
+
+	// Once the rate limit has passed, naming the unknown version re-reads the table.
+	reader.lastVersionRefresh = time.Now().Add(-reader.versionRefreshInterval)
+	hotplugged := httptest.NewRecorder()
+	handler.ServeHTTP(hotplugged, httptest.NewRequest(http.MethodGet, "/tiles/999/13/1/1.png?optional=1", nil))
+	if hotplugged.Code != http.StatusNoContent || hotplugged.Header().Get("Cache-Control") != immutableTileCacheControl {
+		t.Fatalf("hot-plugged version returned status=%d cache-control=%q, want immutable 204", hotplugged.Code, hotplugged.Header().Get("Cache-Control"))
+	}
+
+	// Bogus versions trigger at most one re-read per interval.
+	before := reader.lastVersionRefresh
+	for range 5 {
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/tiles/12345/13/1/1.png?optional=1", nil))
+	}
+	if !reader.lastVersionRefresh.Equal(before) {
+		t.Fatal("unknown versions re-read the versions table inside the rate-limit window")
+	}
+}
+
+func TestVersionsEndpointPicksUpLateVersionsAfterRefreshInterval(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	writer, err := OpenArchive(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := writer.IngestDump(&Dump{Label: "v1", DeclaredCount: 1, Events: []Event{{GridX: 0, GridY: 0, Color: 1, LastModified: 1}}}, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenArchiveForServing(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	mutator, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mutator.Close()
+	if _, err := mutator.Exec(`INSERT INTO versions(id,label,timestamp,source,event_count,declared_count,deletion_count)
+		VALUES(999,'late',999,'fixture',0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+
+	response := httptest.NewRecorder()
+	NewHandler(reader).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/versions", nil))
+	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("versions response: status=%d type=%q", response.Code, response.Header().Get("Content-Type"))
+	}
+	var versions []Version
+	if err := json.Unmarshal(response.Body.Bytes(), &versions); err != nil {
+		t.Fatalf("versions JSON = %s err=%v", response.Body.String(), err)
+	}
+	if len(versions) != 1 || versions[0].ID != version.VersionID || versions[0].Label != "v1" {
+		t.Fatalf("versions within the refresh interval = %+v, want only the startup list", versions)
+	}
+
+	reader.lastVersionRefresh = time.Now().Add(-reader.versionRefreshInterval)
+	refreshed := httptest.NewRecorder()
+	NewHandler(reader).ServeHTTP(refreshed, httptest.NewRequest(http.MethodGet, "/api/versions", nil))
+	versions = nil
+	if err := json.Unmarshal(refreshed.Body.Bytes(), &versions); err != nil {
+		t.Fatalf("versions JSON = %s err=%v", refreshed.Body.String(), err)
+	}
+	if len(versions) != 2 || versions[1].ID != 999 || versions[1].Label != "late" {
+		t.Fatalf("versions after the refresh interval = %+v, want the late version listed", versions)
 	}
 }
 
@@ -224,21 +295,29 @@ func TestNativeTileBoundsMeetExactlyAtHalfCellBoundaries(t *testing.T) {
 	}
 }
 
-func TestFullResolutionTilePreservesNativeShapeOneCellPerTexel(t *testing.T) {
-	a, err := OpenArchive(filepath.Join(t.TempDir(), "archive.db"))
+func TestFullResolutionTilePreservesNativeTileShapeOneCellPerTexel(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	writer, err := OpenArchive(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
 	shape := []tileCoord{{1, 1}, {2, 1}, {2, 2}, {3, 2}, {3, 3}}
 	events := make([]Event, len(shape))
 	for i, cell := range shape {
 		events[i] = Event{GridX: int32(cell.X), GridY: int32(cell.Y), Color: 0xff0000, LastModified: int64(i + 1)}
 	}
-	version, err := a.IngestDump(&Dump{Label: "shape", DeclaredCount: len(events), Events: events}, "fixture")
+	version, err := writer.IngestDump(&Dump{Label: "shape", DeclaredCount: len(events), Events: events}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchiveForServing(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
 	data, err := a.GetTile(version.VersionID, maxZoom, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -311,88 +390,24 @@ func TestParentMergePlacesNorthAndSouthChildrenCorrectly(t *testing.T) {
 	}
 }
 
-func TestViewerUsesSignedNativeGridTilesAndExactCorners(t *testing.T) {
+// TestViewerUsesServerRoutes guards the wiring the Go server must agree with:
+// the favicon and pixel-tile-layer script tags, the style document URLs, the
+// tile URL pattern, and the version endpoint. Viewer behavior itself is covered
+// by viewer_test.js; do not re-assert source fragments here.
+func TestViewerUsesServerRoutes(t *testing.T) {
 	html := string(viewerHTML)
 	for _, fragment := range []string{
 		"<link rel=\"icon\" href=\"/favicon.ico\">",
-		"style:'/map-style.json'",
-		"renderWorldCopies:true",
+		"'/map-style.json'",
+		"'/map-style-dark.json'",
 		"<script src=\"/pixel-tile-layer.js\"></script>",
 		"new PixelTileLayer('pixel-tiles')",
-		"function nativeTileRange(bounds,z)",
-		"return {minX,maxX,minY,maxY}",
-		"function visibleNativeTiles(bounds,z)",
-		"Math.floor((bounds.getWest()+180)/360)",
-		"world*360",
-		"mx/gridSize+0.5",
-		"my/gridSize+0.5",
-		"function nativeTileCorners(z,x,y,world=0)",
-		"(gx0-0.5)*gridSize",
-		"imageOrientation:'flipY'",
-		"`/tiles/${version}/${z}/${x}/${y}.png?optional=1`",
-		"response.status===204",
-		"const maxCachedTiles=256",
-		"const tileUsage=new Map()",
-		"touchLoadedTile",
-		"evictTileCache",
-		"async function fetchTileBlob",
-		"async function cropParentTile",
-		"async function loadFallbackForTile",
-		"fallback/${version}/${z}/${x}/${y}@${world}",
-		"resizeQuality:'pixelated'",
-		"result.blob===null",
-		"Promise.race",
-		"touchLoadedTile(fallbackKey",
-		"new AbortController()",
-		"Failed to decode detail tile",
-		"generation!==refreshGeneration)return {kind:'detail',stale:true}",
-		"if(generation!==refreshGeneration){if(result.bitmap)result.bitmap.close();return false}",
-		"Promise.allSettled(background)",
-		"Math.floor(zoom)",
-		"const nativeZoomThreshold=10.5",
-		"const movingDataLevel=(zoom=map.getZoom())=>zoom>=nativeZoomThreshold?maxDataZoom:",
-		"zoom>=nativeZoomThreshold?maxDataZoom",
-		"movingDataLevel(zoom)+1",
-		"const inFlightTiles=new Map()",
-		"const fetches=new Map()",
-		"inFlightTiles.get(url)",
-		"activeRefresh.signature===coarseSignature",
-		"activeRefresh.promise.then(complete=>complete?true:",
-		"refreshTiles(coarseZ,true)",
-		"if(version!==archiveVersion||coarseSignature!==viewportSignature(coarseZ))return",
-		"touchLoadedTile(key,visible,stage)",
-		"const fallbackDelayMs=500",
-		"suppressFallback",
-		"function viewportSignature(z=movingDataLevel())",
-		"function scheduleTileRefresh(settled)",
-		"map.on('move',()=>scheduleTileRefresh(false))",
-		"map.on('moveend',()=>scheduleTileRefresh(true))",
-		"displayedLevel!==z",
-		"const tileLoadConcurrency=48",
-		"async function runTilePool",
-		"const moveRefreshDelayMs=100",
-		"allowFallback",
-		"const missingTiles=new Set()",
-		"missingTiles.has(url)",
+		"/tiles/${version}/${z}/${x}/${y}.png",
+		"'/api/versions'",
 	} {
 		if !strings.Contains(html, fragment) {
-			t.Errorf("viewer is missing native-grid behavior %q", fragment)
+			t.Errorf("viewer is missing server-wired fragment %q", fragment)
 		}
-	}
-	if strings.Contains(html, "type:'raster',tiles:[`${location.origin}/tiles/") || strings.Contains(html, "function tileCorners(x,y,z)") {
-		t.Fatal("viewer still treats archive tiles as standard XYZ raster tiles")
-	}
-	if strings.Contains(html, "tile.openstreetmap.org") {
-		t.Fatal("viewer still uses the placeholder OSM raster style")
-	}
-	if strings.Contains(html, "if(!active.has(key))pixelTileLayer.removeTile(key)") {
-		t.Fatal("viewer still evicts every off-screen tile immediately")
-	}
-	if strings.Contains(html, "minX:minX-1") || strings.Contains(html, "if(refreshController)refreshController.abort()") {
-		t.Fatal("viewer still pads every viewport or aborts every refresh wholesale")
-	}
-	if strings.Contains(html, "showOnlyLevel") || strings.Contains(html, "const levels=[") {
-		t.Fatal("viewer still replaces the whole viewport with a low-resolution level")
 	}
 }
 
@@ -450,13 +465,13 @@ func TestColorAndLowerZoomMajorityPreserveTransparency(t *testing.T) {
 }
 
 func TestIngestKeepsExplicitTombstonesAndHistoricalTiles(t *testing.T) {
-	a, err := OpenArchive(filepath.Join(t.TempDir(), "archive.db"))
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	writer, err := OpenArchive(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
 
-	v1, err := a.IngestDump(&Dump{Label: "v1", DeclaredCount: 2, Events: []Event{
+	v1, err := writer.IngestDump(&Dump{Label: "v1", DeclaredCount: 2, Events: []Event{
 		{GridX: 0, GridY: 0, Color: 0xff0000, LastModified: 10},
 		{GridX: 1, GridY: 0, Color: -1, LastModified: 11},
 	}}, "fixture-v1")
@@ -464,9 +479,24 @@ func TestIngestKeepsExplicitTombstonesAndHistoricalTiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	var tombstone int32
-	if err := a.DB.QueryRow("SELECT color FROM changes WHERE version_id=? AND grid_x=1 AND grid_y=0", v1.VersionID).Scan(&tombstone); err != nil || tombstone != -1 {
+	if err := writer.DB.QueryRow("SELECT color FROM changes WHERE version_id=? AND grid_x=1 AND grid_y=0", v1.VersionID).Scan(&tombstone); err != nil || tombstone != -1 {
 		t.Fatalf("explicit deletion was not stored: color=%d err=%v", tombstone, err)
 	}
+
+	v2, err := writer.IngestDump(&Dump{Label: "v2", DeclaredCount: 1, Events: []Event{
+		{GridX: 0, GridY: 0, Color: -1, LastModified: 20},
+	}}, "fixture-v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchiveForServing(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
 
 	readPixel := func(versionID int64) color.NRGBA {
 		data, err := a.GetTile(versionID, maxZoom, 0, 0)
@@ -482,13 +512,6 @@ func TestIngestKeepsExplicitTombstonesAndHistoricalTiles(t *testing.T) {
 	if got := readPixel(v1.VersionID); got != (color.NRGBA{R: 255, A: 255}) {
 		t.Fatalf("v1 source pixel = %#v, want red", got)
 	}
-
-	v2, err := a.IngestDump(&Dump{Label: "v2", DeclaredCount: 1, Events: []Event{
-		{GridX: 0, GridY: 0, Color: -1, LastModified: 20},
-	}}, "fixture-v2")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if got := readPixel(v2.VersionID); got.A != 0 {
 		t.Fatalf("v2 deleted pixel = %#v, want transparent", got)
 	}
@@ -498,22 +521,30 @@ func TestIngestKeepsExplicitTombstonesAndHistoricalTiles(t *testing.T) {
 }
 
 func TestParentTileInheritsUnchangedSignedChild(t *testing.T) {
-	a, err := OpenArchive(filepath.Join(t.TempDir(), "archive.db"))
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	writer, err := OpenArchive(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
-	if _, err := a.IngestDump(&Dump{Label: "v1", DeclaredCount: 1, Events: []Event{
+	if _, err := writer.IngestDump(&Dump{Label: "v1", DeclaredCount: 1, Events: []Event{
 		{GridX: -512, GridY: 0, Color: 0xff0000, LastModified: 10},
 	}}, "fixture-v1"); err != nil {
 		t.Fatal(err)
 	}
-	v2, err := a.IngestDump(&Dump{Label: "v2", DeclaredCount: 1, Events: []Event{
+	v2, err := writer.IngestDump(&Dump{Label: "v2", DeclaredCount: 1, Events: []Event{
 		{GridX: -1, GridY: 0, Color: 0x0000ff, LastModified: 20},
 	}}, "fixture-v2")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchiveForServing(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
 	data, err := a.GetTile(v2.VersionID, maxZoom-1, -1, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -531,18 +562,26 @@ func TestParentTileInheritsUnchangedSignedChild(t *testing.T) {
 }
 
 func TestHTTPServesViewerVersionMetadataAndPNGTile(t *testing.T) {
-	a, err := OpenArchive(filepath.Join(t.TempDir(), "archive.db"))
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	writer, err := OpenArchive(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
-	version, err := a.IngestDump(&Dump{Label: "2026-01-02", DeclaredCount: 2, Events: []Event{
+	version, err := writer.IngestDump(&Dump{Label: "2026-01-02", DeclaredCount: 2, Events: []Event{
 		{GridX: 0, GridY: 0, Color: 0x123456, LastModified: 123},
 		{GridX: -1, GridY: -1, Color: 0x654321, LastModified: 124},
 	}}, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchiveForServing(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
 	handler := NewHandler(a)
 	favicon := httptest.NewRecorder()
 	handler.ServeHTTP(favicon, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
@@ -577,6 +616,15 @@ func TestHTTPServesViewerVersionMetadataAndPNGTile(t *testing.T) {
 	}
 	if strings.Contains(mapStyle.Body.String(), "http://localhost:5039/") || !strings.Contains(mapStyle.Body.String(), "http://example.com/geopixels-style/tiles/") {
 		t.Fatal("map style URLs were not rewritten through the local proxy")
+	}
+	darkStyle := httptest.NewRecorder()
+	handler.ServeHTTP(darkStyle, httptest.NewRequest(http.MethodGet, "/map-style-dark.json", nil))
+	if darkStyle.Code != http.StatusOK || darkStyle.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("dark map style response: status=%d type=%q", darkStyle.Code, darkStyle.Header().Get("Content-Type"))
+	}
+	if strings.Contains(darkStyle.Body.String(), "http://localhost:5039/") || !strings.Contains(darkStyle.Body.String(), "http://example.com/geopixels-style/tiles/") ||
+		darkStyle.Body.String() == mapStyle.Body.String() {
+		t.Fatal("dark map style was not served as a distinct, proxied style")
 	}
 	blockedStyle := httptest.NewRecorder()
 	handler.ServeHTTP(blockedStyle, httptest.NewRequest(http.MethodPost, "/geopixels-style/tiles/0/0/0.pbf", nil))
@@ -672,7 +720,7 @@ func TestHTTPServesViewerVersionMetadataAndPNGTile(t *testing.T) {
 		t.Fatalf("invalid tile returned status=%d body=%q cache-control=%q", invalidTile.Code, invalidTile.Body.String(), invalidTile.Header().Get("Cache-Control"))
 	}
 
-	broken, err := OpenArchive(filepath.Join(t.TempDir(), "broken.db"))
+	broken, err := OpenArchiveForServing(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,7 +752,8 @@ func TestCLIIngestsLimitedFixture(t *testing.T) {
 }
 
 func TestUnmarkedArchiveRefusesNativeTilesAndIngest(t *testing.T) {
-	a, err := OpenArchive(filepath.Join(t.TempDir(), "archive.db"))
+	dbPath := filepath.Join(t.TempDir(), "archive.db")
+	a, err := OpenArchive(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,12 +764,19 @@ func TestUnmarkedArchiveRefusesNativeTilesAndIngest(t *testing.T) {
 	if err := a.RequireNativeTileFormat(); !errors.Is(err, errIncompatibleTileFormat) {
 		t.Fatalf("format check error = %v, want incompatible format", err)
 	}
-	if _, err := a.GetTile(1, maxZoom, 0, 0); !errors.Is(err, errIncompatibleTileFormat) {
-		t.Fatalf("GetTile error = %v, want incompatible format", err)
-	}
 	_, err = a.IngestDump(&Dump{Label: "blocked", DeclaredCount: 1, Events: []Event{{GridX: 0, GridY: 0, Color: 1, LastModified: 1}}}, "fixture")
 	if !errors.Is(err, errIncompatibleTileFormat) {
 		t.Fatalf("IngestDump error = %v, want incompatible format", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	serving, err := OpenArchiveForServing(dbPath)
+	if serving != nil {
+		serving.Close()
+	}
+	if !errors.Is(err, errIncompatibleTileFormat) {
+		t.Fatalf("serving open error = %v, want incompatible format", err)
 	}
 }
 
@@ -755,7 +811,7 @@ func TestCLIRebuildTilesFromChangesPreservesHistory(t *testing.T) {
 	if err := run([]string{"rebuild-tiles", "-db", dbPath}, &output); err != nil {
 		t.Fatalf("rebuild-tiles failed: %v output=%s", err, output.String())
 	}
-	a, err = OpenArchive(dbPath)
+	a, err = OpenArchiveForServing(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -904,15 +960,22 @@ func TestCLIPostgresCSVIngestAppliesAndCompilesIncrementalChanges(t *testing.T) 
 	if err := run([]string{"ingest-postgres", "-db", dbPath, "-csv", secondCSV, "-label", "incremental"}, &output); err != nil {
 		t.Fatalf("incremental postgres ingest: %v output=%s", err, output.String())
 	}
-	a, err := OpenArchive(dbPath)
+	writer, err := OpenArchive(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var versions int
+	if err := writer.DB.QueryRow("SELECT COUNT(*) FROM versions").Scan(&versions); err != nil || versions != 2 {
+		t.Fatalf("versions=%d err=%v", versions, err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchiveForServing(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	var versions int
-	if err := a.DB.QueryRow("SELECT COUNT(*) FROM versions").Scan(&versions); err != nil || versions != 2 {
-		t.Fatalf("versions=%d err=%v", versions, err)
-	}
 	read := func(versionID int64, gx, gy int32) color.NRGBA {
 		tile := gridCellTile(gx, gy, maxZoom)
 		data, err := a.GetTile(versionID, maxZoom, tile.X, tile.Y)

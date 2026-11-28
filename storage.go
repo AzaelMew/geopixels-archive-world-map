@@ -12,15 +12,32 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
 
 type Archive struct {
-	DB              *sql.DB
-	readOnly        bool
-	servingVersions map[int64]struct{}
+	DB *sql.DB
+	// serving is set only by OpenArchiveForServing. GetTile is serving-only:
+	// a writer archive (OpenArchive) has no version cache, so every GetTile
+	// on it reports sql.ErrNoRows.
+	serving bool
+	// Serving archives cache the versions table. Versions ingested while the
+	// server runs are picked up by refreshVersions, at most once per
+	// versionRefreshInterval, when a request names an unknown version or
+	// lists versions. Ingest commits a version and its tiles in one
+	// transaction, so a visible version is always complete.
+	versionsMu             sync.RWMutex
+	versions               []Version
+	servingVersions        map[int64]struct{}
+	refreshMu              sync.Mutex
+	lastVersionRefresh     time.Time
+	versionRefreshInterval time.Duration
 }
+
+const defaultVersionRefreshInterval = 30 * time.Second
 
 const nativeTileFormatVersion = 1
 
@@ -134,38 +151,88 @@ func OpenArchiveForServing(path string) (*Archive, error) {
 		db.Close()
 		return nil, err
 	}
-	archive := &Archive{DB: db, readOnly: true}
+	archive := &Archive{DB: db, serving: true, versionRefreshInterval: defaultVersionRefreshInterval}
 	if err := archive.RequireNativeTileFormat(); err != nil {
 		db.Close()
 		return nil, err
 	}
-	rows, err := db.Query("SELECT id FROM versions")
+	versions, err := archive.loadVersions()
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	versions := make(map[int64]struct{})
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			db.Close()
-			return nil, err
-		}
-		versions[id] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		db.Close()
-		return nil, err
-	}
-	rows.Close()
-	archive.servingVersions = versions
+	archive.setVersions(versions)
+	archive.lastVersionRefresh = time.Now()
 	return archive, nil
 }
 
+func (a *Archive) loadVersions() ([]Version, error) {
+	rows, err := a.DB.Query(`SELECT id,label,timestamp,source,event_count,declared_count,deletion_count
+		FROM versions ORDER BY timestamp,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	versions := []Version{}
+	for rows.Next() {
+		var version Version
+		if err := rows.Scan(&version.ID, &version.Label, &version.Timestamp, &version.Source, &version.EventCount, &version.DeclaredCount, &version.Deletions); err != nil {
+			return nil, err
+		}
+		versions = append(versions, version)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return versions, rows.Close()
+}
+
+func (a *Archive) setVersions(versions []Version) {
+	known := make(map[int64]struct{}, len(versions))
+	for _, version := range versions {
+		known[version.ID] = struct{}{}
+	}
+	a.versionsMu.Lock()
+	a.versions, a.servingVersions = versions, known
+	a.versionsMu.Unlock()
+}
+
+// refreshVersions re-reads the versions table unless it was read within
+// versionRefreshInterval. Concurrent callers share one query. A failed read
+// keeps the previous list (and still counts as an attempt, so a broken DB
+// can't be hammered by unknown-version requests).
+func (a *Archive) refreshVersions() {
+	if !a.serving {
+		return
+	}
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	if time.Since(a.lastVersionRefresh) < a.versionRefreshInterval {
+		return
+	}
+	a.lastVersionRefresh = time.Now()
+	if versions, err := a.loadVersions(); err == nil {
+		a.setVersions(versions)
+	}
+}
+
+// Versions returns the cached version list, refreshing it if it's stale.
+func (a *Archive) Versions() []Version {
+	a.refreshVersions()
+	a.versionsMu.RLock()
+	defer a.versionsMu.RUnlock()
+	return a.versions
+}
+
+func (a *Archive) knownVersion(versionID int64) bool {
+	a.versionsMu.RLock()
+	defer a.versionsMu.RUnlock()
+	_, exists := a.servingVersions[versionID]
+	return exists
+}
+
 func (a *Archive) Close() error {
-	if !a.readOnly {
+	if !a.serving {
 		_, _ = a.DB.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	}
 	return a.DB.Close()
@@ -182,14 +249,12 @@ func (a *Archive) RequireNativeTileFormat() error {
 	return nil
 }
 
-func (a *Archive) versionExists(versionID int64) (bool, error) {
-	if a.servingVersions != nil {
-		_, exists := a.servingVersions[versionID]
-		return exists, nil
+func (a *Archive) versionExists(versionID int64) bool {
+	if a.knownVersion(versionID) {
+		return true
 	}
-	var exists bool
-	err := a.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM versions WHERE id=?)", versionID).Scan(&exists)
-	return exists, err
+	a.refreshVersions()
+	return a.knownVersion(versionID)
 }
 
 func (a *Archive) IngestDump(dump *Dump, source string) (_ IngestResult, err error) {
@@ -291,45 +356,8 @@ func (a *Archive) IngestEvents(label, source string, declaredCount int, next fun
 		return IngestResult{}, err
 	}
 
-	putState, err := tx.Prepare(`INSERT INTO state(grid_x,grid_y,color,modified) VALUES(?,?,?,?)
-		ON CONFLICT(grid_x,grid_y) DO UPDATE SET color=excluded.color, modified=excluded.modified
-		WHERE excluded.modified>=state.modified`)
+	affected, _, err := applyVersionToState(tx, versionID)
 	if err != nil {
-		return IngestResult{}, err
-	}
-	defer putState.Close()
-	deleteState, err := tx.Prepare("DELETE FROM state WHERE grid_x=? AND grid_y=? AND modified<=?")
-	if err != nil {
-		return IngestResult{}, err
-	}
-	defer deleteState.Close()
-	rows, err := tx.Query("SELECT grid_x,grid_y,color,modified FROM changes WHERE version_id=?", versionID)
-	if err != nil {
-		return IngestResult{}, err
-	}
-	affected := map[tileCoord]struct{}{}
-	for rows.Next() {
-		var event Event
-		if err := rows.Scan(&event.GridX, &event.GridY, &event.Color, &event.LastModified); err != nil {
-			rows.Close()
-			return IngestResult{}, err
-		}
-		if event.Color == -1 {
-			_, err = deleteState.Exec(event.GridX, event.GridY, event.LastModified)
-		} else {
-			_, err = putState.Exec(event.GridX, event.GridY, event.Color, event.LastModified)
-		}
-		if err != nil {
-			rows.Close()
-			return IngestResult{}, err
-		}
-		affected[gridCellTile(event.GridX, event.GridY, maxZoom)] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return IngestResult{}, err
-	}
-	if err := rows.Close(); err != nil {
 		return IngestResult{}, err
 	}
 
@@ -341,6 +369,56 @@ func (a *Archive) IngestEvents(label, source string, declaredCount int, next fun
 		return IngestResult{}, err
 	}
 	return IngestResult{VersionID: versionID, Events: events, Deletions: deletions, ChangedTiles: stored}, nil
+}
+
+// applyVersionToState replays one version's changes onto the state table and
+// returns the z-maxZoom tiles it touched. The modified guards make it safe to
+// run incrementally or during a full rebuild under the ingest watermark.
+func applyVersionToState(tx *sql.Tx, versionID int64) (map[tileCoord]struct{}, int, error) {
+	putState, err := tx.Prepare(`INSERT INTO state(grid_x,grid_y,color,modified) VALUES(?,?,?,?)
+		ON CONFLICT(grid_x,grid_y) DO UPDATE SET color=excluded.color, modified=excluded.modified
+		WHERE excluded.modified>=state.modified`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer putState.Close()
+	deleteState, err := tx.Prepare("DELETE FROM state WHERE grid_x=? AND grid_y=? AND modified<=?")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer deleteState.Close()
+	rows, err := tx.Query("SELECT grid_x,grid_y,color,modified FROM changes WHERE version_id=? ORDER BY grid_x,grid_y", versionID)
+	if err != nil {
+		return nil, 0, err
+	}
+	affected := map[tileCoord]struct{}{}
+	changes := 0
+	for rows.Next() {
+		var event Event
+		if err := rows.Scan(&event.GridX, &event.GridY, &event.Color, &event.LastModified); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		if event.Color == -1 {
+			_, err = deleteState.Exec(event.GridX, event.GridY, event.LastModified)
+		} else {
+			_, err = putState.Exec(event.GridX, event.GridY, event.Color, event.LastModified)
+		}
+		if err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		affected[gridCellTile(event.GridX, event.GridY, maxZoom)] = struct{}{}
+		changes++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	return affected, changes, nil
 }
 
 func compileTiles(tx *sql.Tx, versionID int64, affected map[tileCoord]struct{}) (int, error) {
@@ -466,46 +544,8 @@ func (a *Archive) rebuildVersionTiles(versionID int64) (_ int, _ int, err error)
 			_ = tx.Rollback()
 		}
 	}()
-	putState, err := tx.Prepare(`INSERT INTO state(grid_x,grid_y,color,modified) VALUES(?,?,?,?)
-		ON CONFLICT(grid_x,grid_y) DO UPDATE SET color=excluded.color, modified=excluded.modified`)
+	affected, changes, err := applyVersionToState(tx, versionID)
 	if err != nil {
-		return 0, 0, err
-	}
-	defer putState.Close()
-	deleteState, err := tx.Prepare("DELETE FROM state WHERE grid_x=? AND grid_y=?")
-	if err != nil {
-		return 0, 0, err
-	}
-	defer deleteState.Close()
-	rows, err := tx.Query("SELECT grid_x,grid_y,color,modified FROM changes WHERE version_id=? ORDER BY grid_x,grid_y", versionID)
-	if err != nil {
-		return 0, 0, err
-	}
-	affected := map[tileCoord]struct{}{}
-	changes := 0
-	for rows.Next() {
-		var event Event
-		if err := rows.Scan(&event.GridX, &event.GridY, &event.Color, &event.LastModified); err != nil {
-			rows.Close()
-			return 0, 0, err
-		}
-		if event.Color == -1 {
-			_, err = deleteState.Exec(event.GridX, event.GridY)
-		} else {
-			_, err = putState.Exec(event.GridX, event.GridY, event.Color, event.LastModified)
-		}
-		if err != nil {
-			rows.Close()
-			return 0, 0, err
-		}
-		affected[gridCellTile(event.GridX, event.GridY, maxZoom)] = struct{}{}
-		changes++
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, 0, err
-	}
-	if err := rows.Close(); err != nil {
 		return 0, 0, err
 	}
 	tiles, err := compileTiles(tx, versionID, affected)
@@ -603,25 +643,14 @@ func storeTile(tx *sql.Tx, versionID int64, zoom, x, y int, img image.Image) err
 }
 
 func (a *Archive) GetTile(versionID int64, zoom, x, y int) ([]byte, error) {
-	if a.servingVersions == nil {
-		if err := a.RequireNativeTileFormat(); err != nil {
-			return nil, err
-		}
-	}
 	if zoom < 0 || zoom > maxZoom {
 		return nil, fmt.Errorf("%w: %d/%d/%d", errInvalidTile, zoom, x, y)
 	}
-	var data []byte
-	if a.servingVersions != nil {
-		if _, exists := a.servingVersions[versionID]; !exists {
-			return nil, sql.ErrNoRows
-		}
-		err := a.DB.QueryRow(`SELECT data FROM tiles WHERE z=? AND x=? AND y=? AND version_id<=?
-			ORDER BY version_id DESC LIMIT 1`, zoom, x, y, versionID).Scan(&data)
-		return data, err
+	if !a.versionExists(versionID) {
+		return nil, sql.ErrNoRows
 	}
+	var data []byte
 	err := a.DB.QueryRow(`SELECT data FROM tiles WHERE z=? AND x=? AND y=? AND version_id<=?
-		AND EXISTS (SELECT 1 FROM versions WHERE id=?)
-		ORDER BY version_id DESC LIMIT 1`, zoom, x, y, versionID, versionID).Scan(&data)
+		ORDER BY version_id DESC LIMIT 1`, zoom, x, y, versionID).Scan(&data)
 	return data, err
 }
